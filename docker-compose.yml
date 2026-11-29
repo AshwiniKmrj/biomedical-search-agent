@@ -1,0 +1,29 @@
+# Postgres with the pgvector extension, for the paper search.
+# Start:  docker compose up -d      Stop:  docker compose down      Delete the data too:  docker compose down -v
+# The values in ${...} come from the .env file in this folder (see .env.example).
+
+services:
+  db:
+    # An image is a ready-made package. This one is the official Postgres plus the pgvector extension (Postgres 17).
+    image: pgvector/pgvector:pg17
+    # A container is a running copy of the image. It is created from this file and can be thrown away at any time.
+    container_name: paper-search-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # host:container. Bound to 127.0.0.1 so only this computer can reach the database, not the network.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # A named volume keeps the data when the container is removed. Without it, the database would be empty after `down`.
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Docker runs this command every few seconds; "healthy" means Postgres is ready to take connections.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
