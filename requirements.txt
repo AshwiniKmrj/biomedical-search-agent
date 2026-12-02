@@ -11,3 +11,4 @@ pgvector==0.5.1
 pytest==9.2.0
 openai==3.59.0
 langgraph==1.2.24
+gradio==6.17.3
