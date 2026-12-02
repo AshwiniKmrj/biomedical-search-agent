@@ -155,6 +155,34 @@ def merged(strict: SearchResult, loose: SearchResult, k: int) -> SearchResult:
     return replace(loose, results=papers[:k], more=papers[k:])
 
 
+@dataclass
+class Change:
+    """One change to a topic search that found no papers: the search it becomes, for the user to choose."""
+    label: str  # what the user is shown, without the paper count
+    tool: str
+    arguments: dict
+
+
+def changes(tool: str, args: dict) -> list[Change]:
+    """The changes to a topic search with more than one condition: drop one wanted topic (of an "all of" search
+    with two or more), drop one excluded topic, or ask for any of the topics instead of all of them."""
+    if tool not in LOOSENS and tool not in LOOSENS.values():  # not a topic search with these arguments
+        return []
+    topics, excluding = list(args.get("topics", [])), list(args.get("excluding", []))
+    all_of = tool.startswith("search_all_topics")
+    found = []
+    if all_of and len(topics) > 1:
+        found += [Change(f"Drop {t}", tool, {**args, "topics": [x for x in topics if x != t]}) for t in topics]
+    for e in excluding:
+        rest = [x for x in excluding if x != e]
+        plain = tool.removesuffix("_excluding")
+        found.append(Change(f"Stop excluding {e}", tool if rest else plain,
+                            {"topics": topics, "excluding": rest} if rest else {"topics": topics}))
+    if all_of and len(topics) > 1:
+        found.append(Change(f"Any of {', '.join(topics)}", tool.replace("all_topics", "any_topic"), dict(args)))
+    return found
+
+
 def final_search(searches: list[Search]) -> Search | None:
     """The search the answer shows: the last one that found papers, else the last one; None without searches."""
     with_papers = [s for s in searches if s.result.results]
@@ -251,6 +279,16 @@ class Tools:
         output = cut(format_result(name, result))
         # a reminder right where the model writes next is followed more reliably than one in the system prompt
         return f"{output}\n{SHOWN_NOTE}" if result.results else output
+
+    def count(self, name: str, args: dict) -> int:
+        """How many papers a topic search would pass, without running it."""
+        topics, excluding = args.get("topics", []), args.get("excluding", [])
+        wanted = {"all_of": topics} if name.startswith("search_all_topics") else {"any_of": topics}
+        return self.searcher.count_papers(**wanted, none_of=excluding)
+
+    def drop_exclusion_rule(self) -> None:
+        """The user chose to search without any exclusion: later searches no longer need one."""
+        self.excluded = False
 
     def loosened(self, name: str, args: dict) -> Search | None:
         """The latest "all topics" search that this "any topic" call loosens: same topics, same exclusions."""

@@ -7,6 +7,7 @@
 
 AGENT in .env picks the agent: manual (the hand-written loop, the default) or langgraph; the trace records which.
 One request prints the answer and a short trace. Every trace is saved as JSON in data/traces/.
+With the langgraph agent, one request can pause to ask the user a question; a file runs without pauses.
 A file whose name contains "test" is refused without --allow-test.
 """
 
@@ -18,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from rag.agent import DISCLAIMER, Answer, run_agent
-from rag.agent_graph import run_graph_agent
+from rag.agent_graph import GraphRun, Pause, run_graph_agent
 from rag.config import DATA_DIR, PROJECT_DIR, agent_choice, verify_settings
 from rag.llm import LLM, LLMError
 from rag.search import Searcher
@@ -42,6 +43,22 @@ def print_trace(answer: Answer) -> None:
     prompt, completion = answer.tokens
     print(f"\n{answer.searches} searches, {answer.seconds} s, {prompt} prompt + {completion} completion tokens"
           + (f", stopped: {answer.stopped}" if answer.stopped else ""))
+
+
+def ask_with_pauses(run: GraphRun, request: str) -> Answer:
+    """Run one request; at each pause, show the question and options and read the user's choice."""
+    result = run.start(request)
+    while isinstance(result, Pause):
+        print(f"\n{result.question}")
+        for n, option in enumerate(result.options, start=1):
+            print(f"  {n}. {option}")
+        text = ""
+        while not text:
+            text = input("Choose a number, or type what you want instead: ").strip()
+        number = int(text) if text.isdigit() else 0
+        result = run.resume(result.options[number - 1] if 1 <= number <= len(result.options) else text)
+    print()
+    return result
 
 
 def save(answer: Answer, name: str, extra: dict | None = None) -> Path:
@@ -124,17 +141,20 @@ def main() -> None:
     print(DISCLAIMER + "\n")
     agent = agent_choice()
     llm = LLM.load()
-    tools = Tools(Searcher.load())
+    searcher = Searcher.load()  # shared; each request gets its own Tools for its searches
+    verify_llm = LLM(verify_settings()) if agent == "langgraph" else None
     if agent == "langgraph":
-        verify_llm = LLM(verify_settings())
-        runner = lambda request: run_graph_agent(request, llm, tools, verify_llm=verify_llm)  # noqa: E731
+        runner = lambda request: run_graph_agent(request, llm, Tools(searcher), verify_llm=verify_llm)  # noqa: E731
     else:
-        runner = lambda request: run_agent(request, llm, tools)  # noqa: E731
+        runner = lambda request: run_agent(request, llm, Tools(searcher))  # noqa: E731
     try:
-        if args.file:
+        if args.file:  # a file runs without pauses
             run_file(args.file, args.only, runner, agent)
             return
-        answer = runner(args.request)
+        if agent == "langgraph":
+            answer = ask_with_pauses(GraphRun(llm, Tools(searcher), verify_llm=verify_llm), args.request)
+        else:
+            answer = runner(args.request)
     except LLMError as exc:
         sys.exit(str(exc))
     print(answer.details if args.details else answer.text)

@@ -76,7 +76,7 @@ def needs_search(text: str | None, searches: int) -> bool:
 @dataclass
 class Step:
     kind: str  # "detect", "llm", "tool", "send_back" (answered without a search), "summary" (the per-paper
-    # sentences) or "verify_and_describe"
+    # sentences), "verify_and_describe" or "pause" (the user's choice, graph only)
     seconds: float
     tool: str | None = None
     arguments: str | None = None

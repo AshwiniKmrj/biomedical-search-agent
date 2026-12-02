@@ -9,7 +9,7 @@ from rag.db import connect
 from rag.search import Searcher
 from rag.tools import (POOL, KEEP_EXCLUSION_HINT, LONG_REQUEST, LOOKUP, LOOKUP_FIRST_HINT, MAX_OUTPUT, NAMES, NO_TOPIC_HINT, PARAMETERS, REPEATED, SCHEMAS,
                        SHOWN_NOTE, Tools, answer_list, check_arguments, cut, name_key,
-                       plain_label, search_label)
+                       changes, plain_label, search_label)
 
 
 @pytest.fixture(scope="module")
@@ -358,3 +358,38 @@ def test_output_is_cut_at_a_line():
     out = cut(text)
     assert len(out) <= MAX_OUTPUT + 40 and out.endswith("(cut: output limit)")
     assert all(len(line) == 99 for line in out.splitlines()[1:-1])
+
+
+def test_changes_of_an_all_topics_search_with_an_exclusion():
+    found = [(c.label, c.tool, c.arguments) for c in
+             changes("search_all_topics_excluding", {"topics": ["A", "B"], "excluding": ["C"]})]
+    assert found == [
+        ("Drop A", "search_all_topics_excluding", {"topics": ["B"], "excluding": ["C"]}),
+        ("Drop B", "search_all_topics_excluding", {"topics": ["A"], "excluding": ["C"]}),
+        ("Stop excluding C", "search_all_topics", {"topics": ["A", "B"]}),  # no exclusion left: the plain tool
+        ("Any of A, B", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C"]}),
+    ]
+
+
+def test_changes_keep_the_other_exclusions():
+    found = changes("search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C", "D"]})
+    # topics of an "any of" search are not dropped: fewer topics cannot find more papers
+    assert [(c.label, c.tool, c.arguments) for c in found] == [
+        ("Stop excluding C", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["D"]}),
+        ("Stop excluding D", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C"]}),
+    ]
+
+
+def test_no_changes_for_a_single_condition_or_another_tool():
+    assert changes("search_all_topics", {"topics": ["A"]}) == []
+    assert changes("search_any_topic", {"topics": ["A", "B"]}) == []
+    assert changes("search_by_description", {"description": "x"}) == []
+    assert changes("search_by_abstract_excluding", {"excluding": ["C"]}) == []
+
+
+def test_count_matches_the_papers_a_search_passes(tools, seed):
+    a, b = seed[1][:2]
+    for name, args in [("search_all_topics", {"topics": [a, b]}), ("search_any_topic", {"topics": [a, b]}),
+                       ("search_all_topics_excluding", {"topics": [a], "excluding": [b]})]:
+        tools.run(name, json.dumps(args))
+        assert tools.count(name, args) == tools.searches[-1].result.papers_kept

@@ -11,8 +11,9 @@ import json
 import pytest
 
 import test_agent as manual
-from rag.agent import MAX_SEARCHES, run_agent
-from rag.agent_graph import build_graph, run_graph_agent
+from rag.agent import MAX_SEARCHES, Answer, run_agent
+from rag.agent_graph import (CHOSEN_NOTE, KEEP, KEEP_NOTE, NO, SEARCH_QUESTION, TYPED_NOTE, YES, YES_NOTE,
+                             GraphRun, Pause, build_graph, run_graph_agent)
 from rag.search import SearchResult
 from rag.tools import Search
 from test_agent import *  # noqa: F401,F403  (the loop's tests, collected again for the graph)
@@ -86,3 +87,116 @@ def test_answer_lists_the_papers_with_the_sentences_of_verify_and_describe():
     assert [s.kind for s in result.steps][-1] == "verify_and_describe"  # no separate summary call
     # the model wrote no "User excluded:" line: the papers were described, not checked, and the trace says so
     assert any("no \"User excluded:\" line" in (s.output or "") for s in result.steps)
+
+
+# ----- pauses (GraphRun) -----
+
+class PauseTools(FakeTools):
+    """FakeTools that keep a search for every call, with the paper count given per call, and fixed counts for the
+    changes the pause offers."""
+
+    def __init__(self, *found: int, counts: dict[str, int] | None = None) -> None:
+        super().__init__(*[f"{n} papers pass" for n in found])
+        self.found = list(found)
+        self.counts = counts or {}
+        self.exclusion_rule_dropped = False
+
+    def run(self, name, arguments):
+        n = self.found.pop(0)
+        self.searches.append(Search(name, json.loads(arguments), SearchResult(
+            mode_used="topics", papers_kept=n, fallback=False, wanted_topics=[], note="",
+            results=[manual.paper(i) for i in range(1, min(n, 2) + 1)])))
+        return super().run(name, arguments)
+
+    def count(self, name, args):
+        return self.counts.get(f"{name} {json.dumps(args)}", 0)
+
+    def drop_exclusion_rule(self):
+        self.exclusion_rule_dropped = True
+
+
+ZERO = call("search_all_topics_excluding", '{"topics": ["A", "B"], "excluding": ["C"]}')
+COUNTS = {'search_all_topics_excluding {"topics": ["A"], "excluding": ["C"]}': 12,
+          'search_all_topics {"topics": ["A", "B"]}': 1,
+          'search_any_topic_excluding {"topics": ["A", "B"], "excluding": ["C"]}': 30}
+DESCRIBE = answer('{"1": {"excluded": null, "sentence": "S1."}}')
+DECLINED = "I cannot give medical advice. You can ask: \"find studies on headache treatment\"."
+
+
+def test_a_search_with_no_papers_pauses_with_the_changes_that_find_some():
+    run = GraphRun(FakeLLM(ZERO), PauseTools(0, counts=COUNTS), summarize=False)
+    pause = run.start("A and B but not C")
+    assert isinstance(pause, Pause)
+    assert pause.question.startswith("No paper is on all of: A, B, without C.")
+    # "Drop A" finds no papers: not offered
+    assert pause.options == ["Drop B (12 papers)", "Stop excluding C (1 paper)", "Any of A, B (30 papers)", KEEP]
+
+
+def test_the_chosen_change_runs_as_a_search_then_the_agent_answers():
+    tools, llm = PauseTools(0, 1, counts=COUNTS), FakeLLM(ZERO, answer("User excluded: none\nOne paper."), DESCRIBE)
+    run = GraphRun(llm, tools)
+    run.start("A and B but not C")
+    result = run.resume("Stop excluding C (1 paper)")
+    assert isinstance(result, Answer) and result.model_text == "One paper." and result.searches == 2
+    assert tools.calls[-1] == ("search_all_topics", '{"topics": ["A", "B"]}')  # the graph's call, not the model's
+    assert tools.exclusion_rule_dropped
+    sent = llm.requests[1]  # what the agent saw after the user's choice
+    assert sent[-3] == {"role": "user", "content": CHOSEN_NOTE.format(label="Stop excluding C (1 paper)")}
+    assert sent[-2]["tool_calls"][0]["function"]["name"] == "search_all_topics"
+    assert sent[-1]["role"] == "tool" and sent[-1]["content"] == "1 papers pass"
+    assert [s.kind for s in result.steps].count("pause") == 1
+
+
+def test_keep_as_is_and_a_typed_answer_go_to_the_agent():
+    for choice, note in [(KEEP, KEEP_NOTE), ("only reviews please", TYPED_NOTE.format(text="only reviews please"))]:
+        tools, llm = PauseTools(0, counts=COUNTS), FakeLLM(ZERO, answer("No papers."))
+        run = GraphRun(llm, tools, summarize=False)
+        run.start("A and B but not C")
+        result = run.resume(choice)
+        assert result.model_text == "No papers." and len(tools.calls) == 1
+        assert llm.requests[1][-1] == {"role": "user", "content": note}
+
+
+def test_no_pause_when_no_change_finds_papers_or_the_search_has_one_condition():
+    for first, counts in [(ZERO, {}), (call(), COUNTS)]:
+        run = GraphRun(FakeLLM(first, answer("No papers.")), PauseTools(0, counts=counts), summarize=False)
+        assert isinstance(run.start("x"), Answer)
+
+
+def test_run_graph_agent_never_pauses():
+    result = run_graph_agent("x", FakeLLM(ZERO, answer("No papers.")), PauseTools(0, counts=COUNTS), summarize=False)
+    assert result.model_text == "No papers."
+
+
+def test_a_decline_asks_whether_to_search_and_yes_searches():
+    tools = PauseTools(5)
+    llm = FakeLLM(answer(DECLINED), call(), answer("User excluded: none\nStudies."), DESCRIBE)
+    run = GraphRun(llm, tools)
+    pause = run.start("what should I take for my headache?")
+    assert pause.question == f"{DECLINED}\n\n{SEARCH_QUESTION}" and pause.options == [YES, NO]
+    result = run.resume(YES)
+    assert result.model_text == "Studies." and result.searches == 1
+    assert llm.requests[1][-2:] == [{"role": "assistant", "content": DECLINED}, {"role": "user", "content": YES_NOTE}]
+
+
+def test_no_to_searching_ends_with_the_decline():
+    llm = FakeLLM(answer(DECLINED))
+    run = GraphRun(llm, PauseTools())
+    run.start("what should I take for my headache?")
+    result = run.resume(NO)
+    assert result.model_text == DECLINED and result.searches == 0 and len(llm.requests) == 1
+
+
+def test_the_user_is_asked_to_search_only_once():
+    llm = FakeLLM(answer(DECLINED), answer(DECLINED))
+    run = GraphRun(llm, PauseTools(), summarize=False)
+    run.start("what should I take for my headache?")
+    result = run.resume("are there any studies?")
+    assert isinstance(result, Answer) and result.model_text == DECLINED
+
+
+def test_waiting_for_the_user_is_not_counted_in_the_seconds():
+    run = GraphRun(FakeLLM(answer(DECLINED)), PauseTools())
+    run.start("what should I take for my headache?")
+    run.paused_at -= 100  # the user took 100 s to choose
+    assert run.resume(NO).seconds < 100

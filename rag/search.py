@@ -293,6 +293,32 @@ class Searcher:
         return self._search(vector, wanted if mode != "none" else [], mode, k, exclude=seed_id, other="seed",
                             started=started, skip_title=seed_title, source=source)
 
+    def _topic_filter(self, all_of, any_of, none_of) -> tuple[list[str], list[str], list[str], str, dict]:
+        """The topic names as stored, and the SQL condition with its parameters for papers passing all_of (every
+        one), any_of (at least one) and none_of (none of them)."""
+        all_of, any_of, none_of = (self.resolve_topics(list(n)) if n else [] for n in (all_of, any_of, none_of))
+        if not (all_of or any_of or none_of):
+            raise ValueError("give at least one topic")
+        both = set(all_of + any_of) & set(none_of)
+        if both:
+            raise ValueError(f"topics both wanted and excluded: {', '.join(sorted(both))}")
+        params, conditions = {}, []
+        for i, topic in enumerate(all_of):  # one condition per topic, so each can use the GIN indexes
+            params[f"all{i}"] = [topic]
+            conditions.append(CARRIES.format(p=f"all{i}"))
+        if any_of:
+            params["any"] = any_of
+            conditions.append(CARRIES.format(p="any"))
+        if none_of:
+            params["none"] = none_of
+            conditions.append("NOT " + CARRIES.format(p="none"))
+        return all_of, any_of, none_of, " AND ".join(conditions), params
+
+    def count_papers(self, all_of: list[str] = (), any_of: list[str] = (), none_of: list[str] = ()) -> int:
+        """How many papers pass a topic condition, as in topic_search."""
+        *_, where, params = self._topic_filter(all_of, any_of, none_of)
+        return self.conn.execute(f"SELECT count(*) FROM papers WHERE {where}", params).fetchone()[0]
+
     def topic_search(self, vector: Vector, all_of: list[str] = (), any_of: list[str] = (), none_of: list[str] = (),
                      k: int = 5, other: str = "query", more: int = 0) -> SearchResult:
         """Papers passing a topic condition, nearest to the vector first, then boosted. A topic counts when it is
@@ -306,26 +332,8 @@ class Searcher:
         """
         check_args("filter", k + more)
         started = time.perf_counter()
-        # the names as stored, whatever their case
-        all_of, any_of, none_of = (self.resolve_topics(list(n)) if n else [] for n in (all_of, any_of, none_of))
-        if not (all_of or any_of or none_of):  # only none_of: nearest papers without those topics, no boost
-            raise ValueError("give at least one topic")
-        both = set(all_of + any_of) & set(none_of)
-        if both:
-            raise ValueError(f"topics both wanted and excluded: {', '.join(sorted(both))}")
-
-        params = {"q": as_array(vector), "n": max(BOOST_POOL, k + more + EXTRA_ROWS)}
-        conditions = []
-        for i, topic in enumerate(all_of):  # one condition per topic, so each can use the GIN indexes
-            params[f"all{i}"] = [topic]
-            conditions.append(CARRIES.format(p=f"all{i}"))
-        if any_of:
-            params["any"] = any_of
-            conditions.append(CARRIES.format(p="any"))
-        if none_of:
-            params["none"] = none_of
-            conditions.append("NOT " + CARRIES.format(p="none"))
-        where = " AND ".join(conditions)
+        all_of, any_of, none_of, where, params = self._topic_filter(all_of, any_of, none_of)
+        params |= {"q": as_array(vector), "n": max(BOOST_POOL, k + more + EXTRA_ROWS)}
         kept = self.conn.execute(f"SELECT count(*) FROM papers WHERE {where}", params).fetchone()[0]
         nearest = by_score(self.conn.execute(
             f"{SELECT} FROM papers WHERE {where} ORDER BY embedding <=> %(q)s LIMIT %(n)s", params).fetchall())
