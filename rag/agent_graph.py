@@ -18,6 +18,7 @@ Routes:
     agent -> agent                 answered without a search, not declining medical advice: sent back once
     agent -> verify_and_describe   final answer (searches done, or medical advice declined), or the step limit
     tools -> agent                 after the tool results
+    agent -> agent                 the API rejected the tool call: the reason goes back to the agent as an error
     tools -> verify_and_describe   a repeated error, or the step limit
 
 When the agent has searched, its final answer starts with a "User excluded:" line, which is removed from the note.
@@ -29,8 +30,8 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from rag.agent import (MAX_SEARCHES, MAX_STEPS, NO_SEARCH, NO_SEARCH_STEP, SHORT, SYSTEM_PROMPT, Answer, Step,
-                       error_problems, finish, needs_search, shown_request)
+from rag.agent import (MAX_SEARCHES, MAX_STEPS, NO_SEARCH, NO_SEARCH_STEP, REJECTED, SHORT, SYSTEM_PROMPT, Answer,
+                       Step, error_problems, finish, needs_search, shown_request)
 from rag.verify_and_describe import Verification, verify_and_describe
 from rag.llm import LLM, ToolCall
 from rag.summaries import excluded_topics
@@ -113,6 +114,20 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
                     prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens)
         update: State = {"steps": state["steps"] + [step], "model_calls": state["model_calls"] + 1,
                          "calls": reply.tool_calls, "again": False}
+        if reply.rejected:  # handled like a tool error: back to the agent, "fix once, then stop"
+            output = REJECTED + reply.rejected
+            update["steps"].append(Step(kind="tool", seconds=0.0, tool="(rejected call)", output=output[:SHORT],
+                                        error=True))
+            update["messages"] = state["messages"] + [{"role": "user", "content": output}]
+            problems = error_problems(output)
+            update["last_problems"] = problems
+            if problems & state["last_problems"]:
+                return update | {"stopped": "repeated error", "model_text": "The request could not be completed: "
+                                 f"the same error came back after a fix. {output}"}
+            if state["model_calls"] + 1 >= max_steps:
+                return update | {"stopped": "step limit",
+                                 "model_text": f"The request could not be completed within {max_steps} model calls."}
+            return update | {"again": True}
         if (not reply.tool_calls and needs_search(reply.text, state["searches"]) and not state["asked_to_search"]
                 and state["model_calls"] + 1 < max_steps):
             update["messages"] = state["messages"] + [{"role": "assistant", "content": reply.text or ""},

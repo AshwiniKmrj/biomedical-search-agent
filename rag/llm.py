@@ -22,6 +22,9 @@ from rag.config import PROJECT_DIR, LLMSettings, llm_settings
 
 MAX_RETRIES = 5  # the openai package retries 429 and connection errors with growing waits and follows "retry after"
 MAX_TOKENS = 300  # written tokens per call: a tool call needs ~50, an answer ~100; a runaway list is cut off
+# Some APIs check a tool call against its schema themselves and answer 400 when it does not fit. That is a mistake
+# the model can fix, so it comes back as a rejected reply, not as an error.
+REJECTED_CALL = ("tool call validation failed", "tool_use_failed")
 
 
 @dataclass
@@ -39,6 +42,7 @@ class Reply:
     completion_tokens: int = 0
     seconds: float = 0.0
     cut_off: bool = False  # the reply hit MAX_TOKENS
+    rejected: str | None = None  # the API's reason when it rejected the model's tool call (not run, no text)
 
 
 class LLMError(RuntimeError):
@@ -69,6 +73,10 @@ class LLM:
             except openai.APIConnectionError as exc:
                 raise LLMError(f"cannot reach the LLM at {self.settings.base_url}") from exc
             except openai.APIStatusError as exc:
+                if exc.status_code == 400 and any(r in exc.message.lower() for r in REJECTED_CALL):
+                    reply = Reply(text=None, rejected=exc.message, seconds=round(time.perf_counter() - started, 2))
+                    self._log(messages, tools, reply=asdict(reply))
+                    return reply
                 raise LLMError(f"the LLM answered {exc.status_code}: {exc.message}") from exc
         except LLMError as exc:
             self._log(messages, tools, error=str(exc))

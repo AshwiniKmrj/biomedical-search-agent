@@ -2,7 +2,7 @@
 
 import json
 
-from rag.agent import MAX_SEARCHES, NO_SEARCH, error_problems, run_agent
+from rag.agent import MAX_SEARCHES, NO_SEARCH, REJECTED, error_problems, run_agent
 from rag.llm import Reply, ToolCall
 from rag.search import Paper, SearchResult
 from rag.tools import LOOKUP, LOOKUP_FIRST_HINT, Search
@@ -121,6 +121,24 @@ def test_several_calls_in_one_reply_keep_their_order():
     llm, tools = FakeLLM(two, answer()), FakeTools("first", "second")
     run_agent("x", llm, tools)
     assert [m["content"] for m in llm.requests[1] if m["role"] == "tool"] == ["first", "second"]
+
+
+REJECTION = "Tool call validation failed: parameters for tool search_any_topic did not match schema: /topics: minItems"
+
+
+def test_a_call_the_api_rejects_goes_back_to_the_model_and_is_fixed():
+    llm, tools = FakeLLM(Reply(text=None, rejected=REJECTION), call(), answer()), FakeTools("ok")
+    result = run_agent("x", llm, tools)
+    assert llm.requests[1][-1] == {"role": "user", "content": REJECTED + REJECTION}
+    assert [s.kind for s in result.steps] == ["detect", "llm", "tool", "llm", "tool", "llm"]
+    assert result.steps[2].tool == "(rejected call)" and result.steps[2].error
+    assert result.stopped is None and result.searches == 1
+
+
+def test_the_same_rejection_twice_stops():
+    llm = FakeLLM(Reply(text=None, rejected=REJECTION), Reply(text=None, rejected=REJECTION))
+    result = run_agent("x", llm, FakeTools())
+    assert result.stopped == "repeated error" and len(llm.requests) == 2
 
 
 def test_an_error_is_fixed_once():

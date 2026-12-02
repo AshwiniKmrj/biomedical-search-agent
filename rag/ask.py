@@ -62,10 +62,13 @@ def check(answer: Answer, record: dict) -> dict:
     subject = record.get("excluded_subject")
     if subject:
         calls = [json.loads(s.arguments) for s in used if s.arguments]
-        # the excluded subject must not be among the wanted topics of any search, and an excluding tool was used
+        # the excluded subject must not be among the wanted topics of any search, and it must be excluded: by an
+        # excluding tool, or by the paper check of the langgraph agent
         wanted = " ".join(str(c.get("topics", "")) for c in calls)
         named = re.search(rf"\b{re.escape(subject.lower())}\b", wanted.lower()) is not None  # as a whole word
-        checks["exclusion_ok"] = any(t.endswith("_excluding") for t in tools_used) and not named
+        checked = any(s.kind == "verify_and_describe" and "checked for" in (s.output or "")
+                      and subject.lower() in s.output.lower() for s in answer.steps)
+        checks["exclusion_ok"] = (any(t.endswith("_excluding") for t in tools_used) or checked) and not named
         # the topic names used as exclusions, for reading next to the user's excluded subject
         checks["excluded"] = list(dict.fromkeys(t for c in calls for t in c.get("excluding", [])))
     return checks
@@ -78,7 +81,11 @@ def run_file(path: Path, only: list[str], runner, agent: str) -> None:
     rows = []
     for record in records:
         print(f"{record['id']} ({record['type']}): {record['request'].splitlines()[0][:70]} ...", flush=True)
-        answer = runner(record["request"])
+        try:
+            answer = runner(record["request"])
+        except LLMError as exc:  # one failed request does not end the run
+            answer = Answer(request=record["request"], text="", details="", model_text=str(exc), stopped="LLM error",
+                            searches=0)
         checks = check(answer, record)
         save(answer, record["id"], {"agent": agent, "id": record["id"], "type": record["type"], "checks": checks})
         rows.append((record, answer, checks))

@@ -64,6 +64,7 @@ DISCLAIMER = "This is a research tool, not medical advice."
 NO_SEARCH = ("You have not run a search, so no papers will be shown. Run a search now, unless the request asks for "
              "personal medical advice: then decline it as your instructions say.")
 NO_SEARCH_STEP = "answered without a search and without declining: asked once to search"
+REJECTED = "error: the tool call was rejected before it ran: "  # start of the message for a rejected call
 DECLINE = "medical advice"  # the decline rule of the system prompt makes the model say this phrase
 
 
@@ -208,6 +209,16 @@ def run_agent(request: str, llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, 
         reply = llm.chat(messages, SCHEMAS)
         steps.append(Step(kind="llm", seconds=reply.seconds, output=reply.text, cut_off=reply.cut_off,
                           prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens))
+        if reply.rejected:  # handled like a tool error: back to the model, "fix once, then stop"
+            output = REJECTED + reply.rejected
+            steps.append(Step(kind="tool", seconds=0.0, tool="(rejected call)", output=output[:SHORT], error=True))
+            messages.append({"role": "user", "content": output})
+            problems = error_problems(output)
+            if problems & last_problems:
+                return done(f"The request could not be completed: the same error came back after a fix. {output}",
+                            "repeated error")
+            last_problems = problems
+            continue
         if not reply.tool_calls:
             if needs_search(reply.text, searches) and not asked_to_search and model_calls < max_steps:
                 asked_to_search = True
