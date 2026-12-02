@@ -1,7 +1,8 @@
 """The agent's tools: one tool per decision.
 
     tools = Tools(searcher)
-    topics_text = tools.start(request)          # fixed first step: embed the request, list its strongest topics
+    topics_text = tools.start(request)          # fixed first step: embed the request; for a pasted abstract, list
+                                                # its strongest topics
     output = tools.run(name, arguments_json)    # one tool call; always returns text, errors included
 
 Topic tools keep the papers that carry the wanted topics (strong or soft), rank them by similarity to the
@@ -33,12 +34,15 @@ NO_TOPIC_HINT = ("Hint: To search for a part, use a name only if it means that p
 # last line of the error for a search without an exclusion after a search with one
 KEEP_EXCLUSION_HINT = ("Hint: Every search after a search with an exclusion must also exclude: use a tool whose name ends "
                        "in _excluding.")
-# last line of the error for a name the model has not been shown
-LOOKUP_FIRST_HINT = ("Hint: Use topic names exactly as in the detected topics, a find_topics answer or a search result; for "
-                     "any other name, call find_topics first.")
+# last line of the error for a name that did not come from a lookup
+LOOKUP_FIRST_HINT = ("Hint: Look up each part of the request with find_topics first, and use the names exactly as it "
+                     "returns them.")
+
+# last sentence of the topic tools' descriptions
+NOT_ABSTRACT = "Not for a pasted abstract: use a search_by_abstract tool."
 
 TOPIC_NAME = {"type": "string",
-              "description": "a topic name, exactly as in the detected topics or as find_topics returned it"}
+              "description": "a topic name, exactly as find_topics returned it, or a detected topic of a pasted abstract"}
 
 
 def topic_list(low: int, high: int, what: str) -> dict:
@@ -53,28 +57,28 @@ def tool(name: str, description: str, properties: dict) -> dict:
 
 SCHEMAS = [
     tool(LOOKUP,
-         "Look up the closest topic names for a part of the request that no detected topic matches. Pass that part "
-         "as a short phrase with a few words that say what it is (\"BRCA1 gene, DNA repair, breast cancer\", not "
+         "Look up the topic names for one part of the request. Call it for each part before searching by topics. "
+         "Pass that part as a short phrase with a few words that say what it is (\"BRCA1 gene, DNA repair, breast cancer\", not "
          "\"BRCA1\"). This is a lookup, not a search: it finds no papers and does not count as a search.",
          {"phrase": {"type": "string", "maxLength": MAX_PHRASE, "description": "the part of the request, rewritten with "
                      "context"}}),
     tool("search_all_topics",
          "Find papers that carry every one of the given topics (AND), ranked by similarity to the user's request. "
-         "Use for a request on one subject, or on two or three subjects together (\"bone health and nutrition\").",
+         "Use for a request on one subject, or on two or three subjects together (\"bone health and nutrition\"). " + NOT_ABSTRACT,
          {"topics": topic_list(1, 3, "1 to 3 topics; every paper must carry all of them")}),
     tool("search_all_topics_excluding",
          "Like search_all_topics, but papers carrying any of the excluded topics are left out. Use when the user "
-         "excludes a subject (\"migraine and anxiety, but not caffeine\").",
+         "excludes a subject (\"migraine and anxiety, but not caffeine\"). " + NOT_ABSTRACT,
          {"topics": topic_list(1, 3, "1 to 3 topics; every paper must carry all of them"),
           "excluding": topic_list(1, 3, "1 to 3 topics no paper may carry")}),
     tool("search_any_topic",
          "Find papers that carry at least one of the given topics (OR), ranked by similarity to the user's request. "
          "Use when the user accepts either subject (\"pregnancy or neonatal care\"), or when search_all_topics "
-         "found too few papers.",
+         "found too few papers. " + NOT_ABSTRACT,
          {"topics": topic_list(2, 5, "2 to 5 topics; every paper must carry at least one")}),
     tool("search_any_topic_excluding",
          "Like search_any_topic, but papers carrying any of the excluded topics are left out. Use when the user "
-         "accepts either subject but excludes one (\"psoriasis or gout, but not vaccines\").",
+         "accepts either subject but excludes one (\"psoriasis or gout, but not vaccines\"). " + NOT_ABSTRACT,
          {"topics": topic_list(2, 5, "2 to 5 topics; every paper must carry at least one"),
           "excluding": topic_list(1, 3, "1 to 3 topics no paper may carry")}),
     tool("search_by_abstract",
@@ -86,14 +90,18 @@ SCHEMAS = [
          "user pastes an abstract and wants results on the same subject: pass the topics the user named, or the "
          "abstract's detected topics. The pasted abstract is taken from the request; do not copy it.",
          {"topics": topic_list(1, 5, "1 to 5 topics; every paper must carry at least one")}),
+    tool("search_by_abstract_with_topics_excluding",
+         "Like search_by_abstract_with_topics, but papers carrying any of the excluded topics are left out.",
+         {"topics": topic_list(1, 5, "1 to 5 topics; every paper must carry at least one"),
+          "excluding": topic_list(1, 3, "1 to 3 topics no paper may carry")}),
     tool("search_by_abstract_excluding",
          "Find papers similar to a pasted abstract, leaving out papers that carry any of the excluded topics. Use "
          "when the user pastes an abstract and excludes a subject (\"papers like this one, but not about "
          "children\"). The pasted abstract is taken from the request; do not copy it.",
          {"excluding": topic_list(1, 3, "1 to 3 topics no paper may carry")}),
     tool("search_by_description",
-         "Find papers by meaning only, without topics. Use when no topic fits the request: neither a detected topic "
-         "nor one find_topics suggests. Also use when a topic search found too few papers, or papers that do not "
+         "Find papers by meaning only, without topics. Use when no topic that find_topics returns fits the "
+         "request. Also use when a topic search found too few papers, or papers that do not "
          "match what the user asked to find. This search cannot exclude subjects. Pass the subject of the request, "
          "without words like "
          "\"find me papers on\". Do not include subjects the user wants excluded: this search would find them, "
@@ -172,14 +180,16 @@ def changes(tool: str, args: dict) -> list[Change]:
     all_of = tool.startswith("search_all_topics")
     found = []
     if all_of and len(topics) > 1:
-        found += [Change(f"Drop {t}", tool, {**args, "topics": [x for x in topics if x != t]}) for t in topics]
+        for t in topics:
+            rest = [x for x in topics if x != t]
+            found.append(Change(f"Only {' and '.join(rest)}", tool, {**args, "topics": rest}))
     for e in excluding:
         rest = [x for x in excluding if x != e]
         plain = tool.removesuffix("_excluding")
-        found.append(Change(f"Stop excluding {e}", tool if rest else plain,
+        found.append(Change(f"Allow {e}", tool if rest else plain,
                             {"topics": topics, "excluding": rest} if rest else {"topics": topics}))
     if all_of and len(topics) > 1:
-        found.append(Change(f"Any of {', '.join(topics)}", tool.replace("all_topics", "any_topic"), dict(args)))
+        found.append(Change(" or ".join(topics), tool.replace("all_topics", "any_topic"), dict(args)))
     return found
 
 
@@ -196,7 +206,7 @@ class Tools:
         self.more = max(0, POOL - k)  # further papers each search keeps after the k shown
         self.request_vector = None
         self.searches: list[Search] = []
-        self.shown: set[str] = set()  # topic names the model has been shown in this request, lower case
+        self.shown: set[str] = set()  # topic names the model may use in this request (looked up), lower case
         self.excluded = False  # a search of this request has used an exclusion
         self.pasted = False  # the request contains pasted text
 
@@ -204,15 +214,17 @@ class Tools:
         self.shown |= {name_key(n) for n in names}
 
     def not_shown(self, args: dict) -> list[str]:
-        """Problems for topic names in a call that the model has not been shown, one line per argument."""
-        return [f"in {arg}: not from the detected topics, a find_topics answer or a search result: "
+        """Problems for topic names in a call that did not come from a lookup, one line per argument."""
+        source = "a find_topics answer or the detected topics" if self.pasted else "a find_topics answer"
+        return [f"in {arg}: not from {source}: "
                 + ", ".join(repr(n) for n in unseen)
                 for arg in ("topics", "excluding")
                 if (unseen := [n for n in args.get(arg, []) if name_key(n) not in self.shown])]
 
     # ----- fixed first step -----
     def start(self, request: str) -> str:
-        """Embed the request for the topic tools, and list its strongest topics for the first message.
+        """Embed the request for the topic tools. For a pasted abstract, list its strongest topics for the first
+        message and allow their names in searches; otherwise return "" (topic names come from find_topics).
 
         Each line has a topic name and its description, strongest first. No values or levels are shown.
         """
@@ -226,6 +238,8 @@ class Tools:
         self.shown = set()
         self.excluded = False
         self.pasted = len(request.split()) > LONG_REQUEST
+        if not self.pasted:
+            return ""
         self.show(top)
         return "Topics detected in the request, strongest first:\n" + self.described(top)
 
@@ -270,12 +284,11 @@ class Tools:
             first = len(strict.result.results)
             result.note = (f"{head}; loosened from search {self.searches.index(strict) + 1}: "
                            f"{strict.result.papers_kept} of them pass all of the topics; shown: those {first} first, "
-                           f"then the top {len(result.results) - first} of the rest")
+                           f"then {len(result.results) - first} of the rest, alternating between the topics")
             if len(result.results) < self.k:
                 result.note += f"; only {len(result.results)} of the {self.k} asked for"
         self.searches.append(Search(name, args, result, loosened_from=strict))
         self.excluded = self.excluded or bool(args.get("excluding"))
-        self.show(t for p in result.results for t in p.topics_strong + p.topics_soft)
         output = cut(format_result(name, result))
         # a reminder right where the model writes next is followed more reliably than one in the system prompt
         return f"{output}\n{SHOWN_NOTE}" if result.results else output
@@ -315,10 +328,10 @@ class Tools:
         return self._topics(all_of=topics, none_of=excluding)
 
     def _search_any_topic(self, topics):
-        return self._topics(any_of=topics)
+        return self._topics(any_of=topics, balanced=True)
 
     def _search_any_topic_excluding(self, topics, excluding):
-        return self._topics(any_of=topics, none_of=excluding)
+        return self._topics(any_of=topics, none_of=excluding, balanced=True)
 
     # The pasted abstract is the request, already embedded by start(), so the model does not copy it into the call.
     def _search_by_abstract(self):
@@ -326,6 +339,9 @@ class Tools:
 
     def _search_by_abstract_with_topics(self, topics):
         return self._topics(any_of=topics, other="abstract")
+
+    def _search_by_abstract_with_topics_excluding(self, topics, excluding):
+        return self._topics(any_of=topics, none_of=excluding, other="abstract")
 
     def _search_by_abstract_excluding(self, excluding):
         return self._topics(none_of=excluding, other="abstract")
@@ -375,7 +391,7 @@ def search_label(search: Search) -> str:
         condition = "all of: " + ", ".join(a["topics"])
     elif search.tool.startswith("search_any_topic"):
         condition = "any of: " + ", ".join(a["topics"])
-    elif search.tool == "search_by_abstract_with_topics":
+    elif search.tool.startswith("search_by_abstract_with_topics"):
         condition = "similar to the pasted abstract, any of: " + ", ".join(a["topics"])
     elif search.tool == "search_by_abstract":
         condition = "similar to the pasted abstract, by meaning only"
@@ -412,7 +428,7 @@ def plain_label(search: Search) -> str:
         what = "papers on all of the subjects"
     elif search.tool.startswith("search_any_topic"):
         what = "papers on any of the subjects"
-    elif search.tool == "search_by_abstract_with_topics":
+    elif search.tool.startswith("search_by_abstract_with_topics"):
         what = "papers similar to the pasted abstract, on the same subjects"
     elif search.tool in ("search_by_abstract", "search_by_abstract_excluding"):
         what = "papers similar to the pasted abstract"

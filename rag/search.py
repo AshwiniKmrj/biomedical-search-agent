@@ -24,6 +24,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from itertools import zip_longest
 
 import numpy as np
 import psycopg
@@ -39,7 +40,7 @@ SHARED_MAX = 3  # at most this many shared topics in an explanation
 SHARED_MIN = 0.05  # a shared topic needs at least this share of the topic-level signal (the top one is always shown)
 SUGGEST_BY_MEANING = 3  # closest topics to a text: this many by meaning (the embedded text), then by spelling
 EXTRA_ROWS = 10  # fetched beyond k so repeated papers can be dropped (the corpus has at most 4 copies of a title)
-SELECT = "SELECT id, pmid, title, topics_strong, topics_soft, embedding, 1 - (embedding <=> %(q)s) AS score"
+SELECT = "SELECT id, pmid, title, topics_strong, topics_soft, embedding, 1 - (embedding <=> %(q)s) AS score, link, full_title"
 CARRIES = "(topics_strong && %({p})s::text[] OR topics_soft && %({p})s::text[])"  # one of the topics, strong or soft
 
 
@@ -47,12 +48,14 @@ CARRIES = "(topics_strong && %({p})s::text[] OR topics_soft && %({p})s::text[])"
 class Paper:
     id: str
     pmid: str | None
-    link: str | None  # PubMed page; None for papers without a PMID (NFCorpus)
+    link: str | None  # PubMed or PubMed Central page; None if the paper has no link
     title: str
     score: float
     topics_strong: list[str]
     topics_soft: list[str]
     explanation: str
+    shared: list[tuple[str, float]] = field(default_factory=list)  # strongest shared topics with their shares
+    full_title: str | None = None  # the uncut title, for display
 
 
 @dataclass
@@ -115,6 +118,14 @@ def topic_shares(a: Vector, b: Vector, dims_of: dict[str, list[int]]) -> dict[st
     return dict(zip(lay.labels, (lay.products(a, b) / total).tolist()))
 
 
+def shared_topics(query: Vector, paper: Vector, dims_of: dict[str, list[int]],
+                  skip: frozenset[str] = frozenset()) -> list[tuple[str, float]]:
+    """Up to SHARED_MAX shared topics with their shares, strongest first; skip: topics never named."""
+    shares = topic_shares(query, paper, dims_of)
+    ranked = sorted((s, t) for t, s in shares.items() if s > 0 and t not in skip)[::-1]
+    return [(t, s) for s, t in ranked[:SHARED_MAX] if s >= SHARED_MIN] or [(t, s) for s, t in ranked[:1]]
+
+
 def explain(query: Vector, paper: Vector, dims_of: dict[str, list[int]], soft: float,
             other: str = "query", boost_ranks: tuple[int, int] | None = None,
             skip: frozenset[str] = frozenset()) -> str:
@@ -124,13 +135,9 @@ def explain(query: Vector, paper: Vector, dims_of: dict[str, list[int]], soft: f
     other: what the "differs" part calls the query side: "query" (a request), "abstract" (a pasted abstract)
     or "seed" (a paper from the database).
     boost_ranks: (rank before the boost, rank after); None leaves the boost part out.
-    skip: topics never named in the line. Used for topics the user excluded: the request's vector still carries
-    them, because an embedding cannot express "not", so a paper with a faint trace of an excluded topic could
-    otherwise show it as "shared".
+    skip: topics left out of the line (the ones the user excluded)
     """
-    shares = topic_shares(query, paper, dims_of)
-    ranked = sorted((s, t) for t, s in shares.items() if s > 0 and t not in skip)[::-1]
-    shared = [(t, s) for s, t in ranked[:SHARED_MAX] if s >= SHARED_MIN] or [(t, s) for s, t in ranked[:1]]
+    shared = shared_topics(query, paper, dims_of, skip)
     parts = ["shared " + ", ".join(f"{t} {s:.0%}" for t, s in shared) if shared else "no shared topic"]
 
     # one difference: the strongest topic that one side carries (at least soft) and the other does not;
@@ -320,7 +327,7 @@ class Searcher:
         return self.conn.execute(f"SELECT count(*) FROM papers WHERE {where}", params).fetchone()[0]
 
     def topic_search(self, vector: Vector, all_of: list[str] = (), any_of: list[str] = (), none_of: list[str] = (),
-                     k: int = 5, other: str = "query", more: int = 0) -> SearchResult:
+                     k: int = 5, other: str = "query", more: int = 0, balanced: bool = False) -> SearchResult:
         """Papers passing a topic condition, nearest to the vector first, then boosted. A topic counts when it is
         strong or soft for the paper. all_of: every one (AND); any_of: at least one (OR); none_of: none (NOT).
 
@@ -329,28 +336,44 @@ class Searcher:
         fallback: if fewer than k papers pass, fewer come back and the note says so.
 
         more: how many further papers to keep after the k shown, in the same ranking (SearchResult.more).
+        balanced: with two or more any_of topics, papers carrying several of them come first, then the best papers of
+        each topic in turn, so one topic cannot fill the list.
         """
         check_args("filter", k + more)
         started = time.perf_counter()
         all_of, any_of, none_of, where, params = self._topic_filter(all_of, any_of, none_of)
-        params |= {"q": as_array(vector), "n": max(BOOST_POOL, k + more + EXTRA_ROWS)}
-        kept = self.conn.execute(f"SELECT count(*) FROM papers WHERE {where}", params).fetchone()[0]
-        nearest = by_score(self.conn.execute(
-            f"{SELECT} FROM papers WHERE {where} ORDER BY embedding <=> %(q)s LIMIT %(n)s", params).fetchall())
-
+        balanced = balanced and len(any_of) > 1
         wanted = all_of + any_of
-        ranked = rerank(nearest, k + more, lambda row: sum(
-            BOOST if t in row[3] else BOOST / 2 if t in row[4] else 0.0 for t in wanted))
+        kept = self.conn.execute(f"SELECT count(*) FROM papers WHERE {where}", params).fetchone()[0]
+
+        def nearest_ranked(where: str, params: dict) -> tuple[list, list]:
+            """The nearest papers that pass, and the same re-ranked with the boost."""
+            params = params | {"q": as_array(vector), "n": max(BOOST_POOL, k + more + EXTRA_ROWS)}
+            nearest = by_score(self.conn.execute(
+                f"{SELECT} FROM papers WHERE {where} ORDER BY embedding <=> %(q)s LIMIT %(n)s", params).fetchall())
+            return nearest, rerank(nearest, k + more, lambda row: sum(
+                BOOST if t in row[3] else BOOST / 2 if t in row[4] else 0.0 for t in wanted))
+
+        nearest, ranked = nearest_ranked(where, params)
+        if balanced:
+            several = [row for row in ranked if len(set(any_of) & set(row[3] + row[4])) > 1]
+            taken = {title_key(row[2]) for row in several}
+            per_topic = [[row for row in nearest_ranked(*self._topic_filter(all_of, [t], none_of)[3:])[1]
+                          if title_key(row[2]) not in taken] for t in any_of]
+            in_turn = [row for turn in zip_longest(*per_topic) for row in turn if row is not None]
+            ranked = drop_repeats(several + in_turn, k + more, title_of=lambda r: r[2])
         rows, further = ranked[:k], ranked[k:]
         parts = ([f"all of: {', '.join(all_of)}"] if all_of else []) + \
                 ([f"any of: {', '.join(any_of)}"] if any_of else []) + \
                 ([f"none of: {', '.join(none_of)}"] if none_of else [])
-        shown = (f"the top {len(rows)}, re-ranked by topic match from the {len(nearest)} nearest" if wanted
+        shown = ("papers on several of the topics first, then alternating between the topics" if balanced
+                 else f"the top {len(rows)}, re-ranked by topic match from the {len(nearest)} nearest" if wanted
                  else f"the {len(rows)} nearest")
         note = f"{kept} papers pass ({'; '.join(parts)}); shown: {shown}"
         if len(rows) < k:
             note += f"; only {len(rows)} of the {k} asked for"
-        papers = self._papers(rows + further, as_array(vector), other, boosted=bool(wanted), skip=frozenset(none_of))
+        papers = self._papers(rows + further, as_array(vector), other, skip=frozenset(none_of),
+                              boosted=bool(wanted) and not balanced)
         return SearchResult(mode_used="topics", papers_kept=kept, fallback=False, wanted_topics=wanted, note=note,
                             results=papers[:k], more=papers[k:], seconds=round(time.perf_counter() - started, 3))
 
@@ -424,12 +447,15 @@ class Searcher:
         """Result rows as Papers with their explanation lines. Boosted rows carry (boosted score, rank without boost).
         skip: excluded topics, never named in an explanation."""
         papers = []
-        for rank, (pid, pmid, title, strong, soft, vec, score, *extra) in enumerate(rows, start=1):
+        for rank, (pid, pmid, title, strong, soft, vec, score, link, full_title, *extra) in enumerate(rows, start=1):
             ranks = (extra[1], rank) if boosted else None
+            vec = as_array(vec)
             papers.append(Paper(
-                id=pid, pmid=pmid, link=pubmed_link(pmid), title=title, score=round(float(extra[0] if extra else score), 4),
+                id=pid, pmid=pmid, link=link or pubmed_link(pmid), title=title, full_title=full_title,
+                score=round(float(extra[0] if extra else score), 4),
                 topics_strong=strong, topics_soft=soft,
-                explanation=explain(q, as_array(vec), self.dims_of, self.soft, other, ranks, skip=skip)))
+                explanation=explain(q, vec, self.dims_of, self.soft, other, ranks, skip=skip),
+                shared=[(t, float(s)) for t, s in shared_topics(q, vec, self.dims_of, skip)]))
         return papers
 
 

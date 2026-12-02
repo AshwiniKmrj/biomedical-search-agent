@@ -47,7 +47,8 @@ def load(settings: Settings) -> None:
     rows = []
     for p in papers:
         strong, soft = topic_levels(vectors[p["id"]], labels, settings.topic_strong, settings.topic_soft)
-        rows.append((p["id"], p["source"], p["pmid"], p["title"], p["abstract"], vectors[p["id"]], strong, soft))
+        rows.append((p["id"], p["source"], p["pmid"], p["title"], p["abstract"], vectors[p["id"]], strong, soft,
+                     p["link"], p["full_title"]))
 
     started = time.perf_counter()
     with connect() as conn, conn.transaction(), conn.cursor() as cur:
@@ -68,10 +69,12 @@ def load(settings: Settings) -> None:
                 abstract      text NOT NULL,
                 embedding     vector({int(dim)}) NOT NULL,
                 topics_strong text[] NOT NULL,      -- strongest first
-                topics_soft   text[] NOT NULL
+                topics_soft   text[] NOT NULL,
+                link          text,                 -- web page (NFCorpus only; RELISH links come from the pmid)
+                full_title    text                  -- for display, where the NFCorpus title is cut
             )""")
         cur.executemany("INSERT INTO topics VALUES (%s, %s, %s)", topic_rows(settings, labels))
-        cur.executemany("INSERT INTO papers VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", rows)
+        cur.executemany("INSERT INTO papers VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", rows)
         print(f"\ninserted {len(rows)} papers in {time.perf_counter() - started:.0f} s")
 
         # Indexes are built after the rows are in, which is faster than updating them row by row.

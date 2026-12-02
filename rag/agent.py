@@ -2,7 +2,8 @@
 
     answer = run_agent(request, llm, tools)    # answer.text, answer.steps, answer.stopped
 
-A fixed first step embeds the request and lists its strongest topics; then the model calls tools until it answers.
+A fixed first step embeds the request (and lists the strongest topics of a pasted abstract); then the model calls
+tools until it answers.
 
 Guardrails:
     searches       at most MAX_SEARCHES (find_topics lookups do not count)
@@ -33,8 +34,8 @@ You are a medical paper search assistant. You find papers in the database that m
 ## Context
 The database holds about 10,000 biomedical paper abstracts. Every abstract is labelled with a set of topics, each strong (the topic is very present in the abstract) or soft (less present).
 You can search by meaning (semantic search) and by topics, both strong and soft.
-The input holds the user's request and the topics detected in it, strongest first. Each line has a topic name, then a description of what the topic is about: read the description to judge whether the topic matches the request.
-If no detected topic matches a part of the request, call find_topics to look up more topic names. It returns names close in meaning, but a close name can be about a different or opposite subject, so read its description before using it.
+Topic names come from find_topics: call it to look up the names for a part of the request. Each line of its answer has a topic name, then a description of what the topic is about. It returns names close in meaning, but a close name can be about a different or opposite subject, so read the description to judge whether the topic matches that part.
+When the user pastes an abstract, the input also lists the topics detected in the abstract, strongest first.
 
 ## Tool Guidance
 - You have a set of tools for different kinds of search. Each tool's description says when to use it.
@@ -46,7 +47,7 @@ If no detected topic matches a part of the request, call find_topics to look up 
 2. If it asks for personal medical advice, do not search and do not call find_topics: call no tool at all. Say that you cannot give medical advice, and offer a request they can send, for example: ask "find studies on <what they asked about>".
 3. Otherwise search, also for studies on medicines or doses. Never answer the question yourself.
 4. Split the request into its parts. For example, "papers on migraine and anxiety but not caffeine" has three parts: include abstracts with migraine and anxiety, but exclude abstracts with caffeine.
-5. Topic names are fixed. Match each part of the request to a detected topic that means it, using its name exactly. Do not use a topic that means something not included in the request. If no detected topic matches a part, call find_topics with that part rewritten as a short phrase with a few words that say what it is (for example "BRCA1 gene, DNA repair, breast cancer", not "BRCA1"). For a part to search for, use a topic it returns only if it means that part. In excluding, list every topic that is about the excluded subject, wholly or in part. A topic that covers only a small part of the excluded subject should still be excluded: every excluded topic removes papers the user does not want. Do not list a topic that is about a different subject, even if find_topics ranks it close. If the listed topics do not cover the whole excluded subject, state in the note that the exclusion is partial. If no topic fits, search without that part and say so. Exclude only what the user excluded.
+5. Topic names are fixed. Before searching by topics, call find_topics for each part of the request, with that part rewritten as a short phrase with a few words that say what it is (for example "BRCA1 gene, DNA repair, breast cancer", not "BRCA1"). You can look up several parts in one reply. Use a name exactly as find_topics returned it, and only if it means that part. Do not use a topic that means something not included in the request. For a pasted abstract, you can also use its detected topics. In excluding, list every topic that is about the excluded subject, wholly or in part. A topic that covers only a small part of the excluded subject should still be excluded: every excluded topic removes papers the user does not want. Do not list a topic that is about a different subject, even if find_topics ranks it close. If the listed topics do not cover the whole excluded subject, state in the note that the exclusion is partial. If no topic fits, search without that part and say so. Exclude only what the user excluded.
 6. Choose the tool whose description fits how the parts are joined.
 7. Search with every part of the request. Do not leave a part out.
 8. If the search finds too few papers, you may loosen it (any instead of all, or search by meaning). Fewer papers than asked for can also be the right answer. Every search after a search with an exclusion must also exclude.
@@ -75,7 +76,7 @@ def needs_search(text: str | None, searches: int) -> bool:
 
 @dataclass
 class Step:
-    kind: str  # "detect", "llm", "tool", "send_back" (answered without a search), "summary" (the per-paper
+    kind: str  # "detect", "llm", "tool", "send_back" (asked to search or to exclude), "summary" (the per-paper
     # sentences), "verify_and_describe" or "pause" (the user's choice, graph only)
     seconds: float
     tool: str | None = None
@@ -122,6 +123,14 @@ def shown_request(request: str) -> str:
     hidden = len(words) - HEAD_WORDS - TAIL_WORDS
     return (" ".join(words[:HEAD_WORDS]) + f" [... {hidden} more words of pasted text: already used for the "
             f"search, do not copy it] ... " + " ".join(words[-TAIL_WORDS:]))
+
+
+EMBEDDED = "request embedded"  # the detect step's trace output when no topics are listed
+
+
+def first_message(request: str, detected: str) -> str:
+    """The request as the model sees it, then the detected topics when there are any (a pasted abstract)."""
+    return "\n\n".join(part for part in (f"Request: {shown_request(request)}", detected) if part)
 
 
 def error_problems(output: str) -> set[str]:
@@ -175,7 +184,8 @@ def finish(request: str, model_text: str, stopped: str | None, steps: list[Step]
             plain_lines = [f"Search {n}: {plain_label(search)}", plain_list(search, sentences)]
             if verification:
                 skipped = skipped_by_search.get(n - 1, [])
-                plain_lines += result_lines(verification, skipped, search.result.results)
+                plain_lines += result_lines(verification, skipped, search.result.results,
+                                            search.result.papers_kept)
                 detail_lines += details_lines(verification, skipped, search.result.results)
             plain.append("\n".join(plain_lines))
         details.append("\n".join(detail_lines))
@@ -199,9 +209,9 @@ def run_agent(request: str, llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, 
 
     t0 = time.perf_counter()
     detected = tools.start(request)
-    steps.append(Step(kind="detect", seconds=round(time.perf_counter() - t0, 2), output=detected))
+    steps.append(Step(kind="detect", seconds=round(time.perf_counter() - t0, 2), output=detected or EMBEDDED))
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"Request: {shown_request(request)}\n\n{detected}"}]
+                {"role": "user", "content": first_message(request, detected)}]
     last_problems: set[str] = set()  # the problems of the previous tool error; empty after a call that worked
 
     asked_to_search = False

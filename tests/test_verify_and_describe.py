@@ -4,7 +4,9 @@ no database."""
 import json
 import re
 
-from rag.agent_graph import GRAPH_CHANGES, GRAPH_SYSTEM_PROMPT, read_excluded, run_graph_agent
+import pytest
+
+from rag.agent_graph import GraphRun, GRAPH_CHANGES, GRAPH_SYSTEM_PROMPT, read_excluded, run_graph_agent
 from rag.agent_graph import VERIFY
 from rag.llm import Reply
 from rag.verify_and_describe import (MAX_BATCH, Verification, check_papers, details_lines, result_lines,
@@ -58,7 +60,8 @@ def shown_ids(tools: PoolTools) -> list[str]:
 
 
 def run(tools: PoolTools, note: str, *checker_replies):
-    brain, checker = FakeLLM(search(), answer(note)), FakeLLM(*checker_replies)
+    # the note twice: an answer that names an excluded subject is sent back once when no search excluded a topic
+    brain, checker = FakeLLM(search(), answer(note), answer(note)), FakeLLM(*checker_replies)
     return run_graph_agent("spine without surgery", brain, tools, verify_llm=checker), brain, checker
 
 
@@ -84,7 +87,7 @@ def test_skipped_papers_are_replaced_by_the_next_ones():
     tools = PoolTools()
     result, brain, checker = run(tools, "Excluded: surgery\nI searched by meaning.",
                                 verdicts(range(1, 9), {2: "surgery", 4: "surgery"}))
-    assert papers_sent(checker) == [8] and len(brain.requests) == 2
+    assert papers_sent(checker) == [8] and len(brain.requests) == 3
     assert shown_ids(tools) == ["relish:1", "relish:3", "relish:5", "relish:6", "relish:7"]
     sent = checker.requests[0][1]["content"]
     assert "Excluded by the user: surgery" in sent and "[8] Paper 8\nAbstract: Abstract of relish:8." in sent and "Paper 9" not in sent
@@ -175,7 +178,7 @@ def test_without_exclusions_the_shown_papers_are_only_described():
 def test_only_the_final_search_is_checked_and_shown():
     tools = PoolTools()
     brain = FakeLLM(search(), call(name="search_by_description", args='{"description": "back pain"}'),
-                    answer("Excluded: surgery\nI searched twice."))
+                    *[answer("Excluded: surgery\nI searched twice.")] * 2)
     checker = FakeLLM(verdicts(range(1, 9), {1: "surgery"}))
     result = run_graph_agent("spine without surgery", brain, tools, verify_llm=checker)
     assert papers_sent(checker) == [8]
@@ -217,3 +220,47 @@ def test_one_plain_line_per_excluded_subject_without_counts():
     assert details_lines(v, [(paper(3), "surgery")], shown) == [
         "Left out (1):\n- Paper 3 (https://pubmed.ncbi.nlm.nih.gov/3/): surgery",
         "Not checked, the check failed (1):\n- Paper 2 (https://pubmed.ncbi.nlm.nih.gov/2/)"]
+
+
+def test_the_answer_says_how_many_papers_were_checked_when_all_were_left_out():
+    v, skipped = Verification(["surgery", "children"]), [(paper(1), "surgery"), (paper(2), "surgery")]
+    assert result_lines(v, skipped, [], found=1844) == [
+        "The 2 closest papers were all about surgery. The others were not checked."]
+    assert result_lines(v, skipped, [], found=2) == ["All papers found were about surgery."]
+
+
+# ----- further papers -----
+def start(tools: PoolTools, note: str, *checker_replies) -> tuple[GraphRun, FakeLLM]:
+    checker = FakeLLM(*checker_replies)
+    run = GraphRun(FakeLLM(search(), answer(note), answer(note)), tools, verify_llm=checker)
+    run.start("spine treatment")
+    return run, checker
+
+
+def test_no_further_call_until_more_papers_are_asked_for():
+    tools = PoolTools(pool_size=12)
+    run, checker = start(tools, "Excluded: none\nI searched.", verdicts(range(1, 6)), verdicts(range(1, 6)),
+                         verdicts(range(1, 3)))
+    assert len(checker.requests) == 1 and run.papers_left == 7
+    first = run.answer
+    more = run.show_more()
+    assert papers_sent(checker) == [5, 5] and run.papers_left == 2
+    assert shown_ids(tools) == [f"relish:{n}" for n in range(1, 11)] and len(more.sentences) == 10
+    assert "10. Paper 10\n" in more.text and more.model_text == first.model_text
+    assert [s.kind for s in more.steps].count(VERIFY) == 2
+    run.show_more()
+    assert papers_sent(checker) == [5, 5, 2] and run.papers_left == 0
+    with pytest.raises(RuntimeError):
+        run.show_more()
+
+
+def test_further_papers_are_checked_for_the_excluded_subject():
+    tools = PoolTools()
+    # 8 checked, 1 left out: 5 shown, 2 more already described (7 and 8)
+    run, checker = start(tools, "Excluded: surgery\nI searched.", verdicts(range(1, 9), {2: "surgery"}),
+                         verdicts(range(1, 4), {1: "surgery"}))
+    assert shown_ids(tools) == [f"relish:{n}" for n in (1, 3, 4, 5, 6)]
+    more = run.show_more()
+    assert papers_sent(checker) == [8, 3]  # 7 and 8 are not checked again
+    assert shown_ids(tools) == [f"relish:{n}" for n in (1, 3, 4, 5, 6, 7, 8, 10, 11)]
+    assert more.skipped == {"relish:2": "surgery", "relish:9": "surgery"}

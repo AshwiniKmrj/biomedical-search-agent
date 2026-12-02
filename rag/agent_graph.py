@@ -8,7 +8,7 @@ that checks and describes the papers found.
                          ask_user (pauses only), after agent or tools
 
 Nodes:
-    detect               embeds the request and lists its strongest topics
+    detect               embeds the request (and lists the strongest topics of a pasted abstract)
     agent                one LLM call: the next move (tool calls or an answer)
     tools                runs the tool calls of one reply, with the search limit and "fix once, then stop"
     ask_user             pauses for the user's choice (interrupt), then acts on it
@@ -19,6 +19,7 @@ Nodes:
 Routes:
     agent -> tools                 the reply has tool calls
     agent -> agent                 answered without a search, not declining medical advice: sent back once
+    agent -> agent                 named an excluded subject, but no search excluded a topic: sent back once
     agent -> ask_user              medical advice declined: ask whether to search for studies instead
     agent -> verify_and_describe   final answer (searches done, or medical advice declined), or the step limit
     tools -> agent                 after the tool results
@@ -27,7 +28,7 @@ Routes:
                                    that would find some, with their paper counts
     tools -> verify_and_describe   a repeated error, or the step limit
     ask_user -> tools              the user chose a change: the graph runs that search itself
-    ask_user -> agent              "yes" to searching, "keep as is", or a typed answer: the agent goes on
+    ask_user -> agent              "yes" to searching, search by meaning, stop, or a typed answer: the agent goes on
     ask_user -> verify_and_describe  "no" to searching
 
 When the agent has searched, its final answer starts with a "User excluded:" line, which is removed from the note.
@@ -45,9 +46,9 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from rag.agent import (MAX_SEARCHES, MAX_STEPS, NO_SEARCH, NO_SEARCH_STEP, REJECTED, SHORT, SYSTEM_PROMPT, Answer,
-                       Step, error_problems, finish, needs_search, shown_request)
-from rag.verify_and_describe import Verification, verify_and_describe
+from rag.agent import (EMBEDDED, MAX_SEARCHES, MAX_STEPS, NO_SEARCH, NO_SEARCH_STEP, REJECTED, SHORT, SYSTEM_PROMPT,
+                       Answer, Step, error_problems, finish, first_message, needs_search, shown_request)
+from rag.verify_and_describe import Call, Verification, describe_more, papers_left, verify_and_describe
 from rag.llm import LLM, ToolCall
 from rag.summaries import excluded_topics
 from rag.tools import LOOKUP, REPEATED, SCHEMAS, Tools, changes
@@ -77,6 +78,11 @@ EXCLUDED_LINE = re.compile(r"^[\s*_]*(?:user\s+)?excluded[\s*_]*:(.*)$", re.IGNO
 BRACKETS = re.compile(r"\([^)]*\)|\[[^\]]*\]")  # text in brackets after a subject; removed so it is not read as a subject
 NOTHING = {"", "none", "nothing", "no", "n/a", "-"}
 VERIFY = "verify_and_describe"  # the node and the kind of its trace steps
+# sent once when the "User excluded:" line names subjects but no search excluded a topic
+NO_EXCLUSION = ("You named {subjects} as excluded, but no search excluded a topic. Look up each excluded subject with "
+                "find_topics, then search again with a tool whose name ends in _excluding. If no topic fits, give your "
+                "answer again.")
+NO_EXCLUSION_STEP = "named an excluded subject, but no search excluded a topic: asked once to exclude it"
 ASK = "ask_user"  # the node that pauses for the user's choice
 # the project's types that the checkpointer may read back from a saved state; others are refused
 STATE_TYPES = [("rag.agent", "Step"), ("rag.agent", "Answer"), ("rag.llm", "ToolCall"),
@@ -84,10 +90,13 @@ STATE_TYPES = [("rag.agent", "Step"), ("rag.agent", "Answer"), ("rag.llm", "Tool
                ("rag.search", "Paper"), ("rag.search", "SearchResult")]
 
 # the pause after a topic search with more than one condition found no papers
-KEEP = "Keep as is"
-KEEP_NOTE = "The user chose to keep the search as it is. Answer with what you have; do not search again."
+MEANING = "Search by meaning instead"
+MEANING_NOTE = ("The user chose to search by meaning instead of by topics. Use search_by_description with the subject of "
+                "the request. Subjects the user excluded stay excluded.")
+STOP = "Stop here"
+STOP_NOTE = "The user chose to stop here. Answer with what you have; do not search again."
 CHOSEN_NOTE = ("The user chose a change to the search: {label}. The search below was run for them. A subject the user "
-               "stopped excluding is no longer excluded.")
+               "allowed is no longer excluded.")
 # the pause after the agent declined a request for personal medical advice
 YES, NO = "Yes", "No"
 SEARCH_QUESTION = "Search for studies on this instead?"
@@ -124,6 +133,7 @@ class State(TypedDict, total=False):
     model_calls: int
     searches: int
     asked_to_search: bool  # the model answered before any search worked and was asked once to search
+    asked_to_exclude: bool  # the model was asked once to exclude by topic, or the user dropped the exclusion by topic
     again: bool  # the last model reply was sent back: ask the model again
     last_problems: set[str]  # the problems of the previous tool error; empty after a call that worked
     stopped: str | None  # None: the model answered; else "repeated error" or "step limit"
@@ -136,11 +146,25 @@ class State(TypedDict, total=False):
 
 
 def drop_question(tool: str, args: dict) -> str:
-    condition = ", ".join(args.get("topics", []))
+    """What the user is asked when a topic search found no papers (Markdown)."""
+    def bold(names: list[str]) -> str:
+        return ", ".join(f"**{n}**" for n in names)
+
     joined = "all of" if tool.startswith("search_all_topics") else "any of"
-    without = f", without {', '.join(args['excluding'])}" if args.get("excluding") else ""
-    return (f"No paper is on {joined}: {condition}{without}. Choose a change (papers it would find), or type what "
-            "you want instead.")
+    these = f"{joined} these topics: " if len(args["topics"]) > 1 else "the topic "
+    without = f", leaving out {bold(args['excluding'])}" if args.get("excluding") else ""
+    return (f"No paper is labelled with {these}{bold(args['topics'])}{without}.\n\n"
+            "Topics are broad labels from the database, picked as the closest match to your request. What next?")
+
+
+def verify_step(call: Call, subjects: list[str]) -> Step:
+    """The trace step of one verify_and_describe call."""
+    what = (f"{call.papers} papers checked for {', '.join(subjects)}, {call.skipped} left out" if subjects
+            else f"{call.papers} papers described")
+    flags = ("; retried" if call.retried else "") + ("; FAILED, papers kept unchecked" if call.failed else "")
+    return Step(kind=VERIFY, seconds=call.seconds, cut_off=call.cut_off,
+                output=what + flags + (f"; problems: {'; '.join(call.problems)}" if call.problems else ""),
+                prompt_tokens=call.prompt_tokens, completion_tokens=call.completion_tokens)
 
 
 def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: bool = True,
@@ -153,12 +177,12 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
     def detect(state: State) -> State:
         t0 = time.perf_counter()
         detected = tools.start(state["request"])
-        step = Step(kind="detect", seconds=round(time.perf_counter() - t0, 2), output=detected)
+        step = Step(kind="detect", seconds=round(time.perf_counter() - t0, 2), output=detected or EMBEDDED)
         messages = [{"role": "system", "content": GRAPH_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Request: {shown_request(state['request'])}\n\n{detected}"}]
+                    {"role": "user", "content": first_message(state["request"], detected)}]
         return {"messages": messages, "steps": [step], "model_calls": 0, "searches": 0, "last_problems": set(),
                 "stopped": None, "exclusions": None, "asked_to_search": False, "offer": None,
-                "offered_search": False}
+                "offered_search": False, "asked_to_exclude": False}
 
     def agent(state: State) -> State:
         reply = llm.chat(state["messages"], SCHEMAS)
@@ -188,6 +212,14 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
             return update | {"asked_to_search": True, "again": True}
         if not reply.tool_calls:
             update["exclusions"], update["model_text"] = read_excluded(reply.text or "")
+            if (update["exclusions"] and 0 < state["searches"] < MAX_SEARCHES and not state["asked_to_exclude"]
+                    and state["model_calls"] + 1 < max_steps
+                    and not any(s.arguments.get("excluding") for s in tools.searches)):
+                note = NO_EXCLUSION.format(subjects=", ".join(update["exclusions"]))
+                update["messages"] = state["messages"] + [{"role": "assistant", "content": reply.text or ""},
+                                                          {"role": "user", "content": note}]
+                update["steps"].append(Step(kind="send_back", seconds=0.0, output=NO_EXCLUSION_STEP))
+                return update | {"asked_to_exclude": True, "again": True}
             declined = state["searches"] == 0 and not needs_search(reply.text, 0)
             if pauses and declined and not state["offered_search"] and state["model_calls"] + 1 < max_steps:
                 update["offer"] = {"kind": "search", "question": f"{update['model_text']}\n\n{SEARCH_QUESTION}",
@@ -237,7 +269,7 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
         return update | {"messages": messages, "steps": steps, "searches": searches, "last_problems": last_problems}
 
     def drop_offer(tool: str, args: dict) -> dict | None:
-        """The changes that would find papers, with their counts, and "keep as is"; None when no change would."""
+        """The options after a search without papers; None when no change would find any."""
         options = []
         for change in changes(tool, args):
             n = tools.count(change.tool, change.arguments)
@@ -246,7 +278,8 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
                                  "tool": change.tool, "arguments": change.arguments})
         if not options:
             return None
-        return {"kind": "drop", "question": drop_question(tool, args), "options": options + [{"label": KEEP}]}
+        return {"kind": "drop", "question": drop_question(tool, args), 
+                "options": [{"label": MEANING}, *options, {"label": STOP}]}
 
     def ask_user(state: State) -> State:
         # nothing runs before interrupt(): on resume LangGraph runs this node again from its start
@@ -262,11 +295,15 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
             messages += [{"role": "assistant", "content": state["model_text"]},
                          {"role": "user", "content": YES_NOTE if chosen else TYPED_NOTE.format(text=choice)}]
             return update | {"messages": messages, "again": True}
-        if chosen is None or chosen["label"] == KEEP:
-            note = KEEP_NOTE if chosen else TYPED_NOTE.format(text=choice)
+        if chosen is None or "tool" not in chosen:
+            if choice == MEANING:  # this search takes no excluded topics
+                tools.drop_exclusion_rule()
+                update["asked_to_exclude"] = True
+            note = {MEANING: MEANING_NOTE, STOP: STOP_NOTE}.get(choice) or TYPED_NOTE.format(text=choice)
             return update | {"messages": messages + [{"role": "user", "content": note}], "again": True}
         if "excluding" not in chosen["arguments"]:
             tools.drop_exclusion_rule()
+            update["asked_to_exclude"] = True
         # the chosen search goes to the tools node as a tool call, so it runs like any other search
         call = ToolCall(id=f"user-choice-{len(steps)}", name=chosen["tool"], arguments=json.dumps(chosen["arguments"]))
         messages += [{"role": "user", "content": CHOSEN_NOTE.format(label=chosen["label"])},
@@ -285,13 +322,7 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
         if state["exclusions"] is None and state["stopped"] is None:
             steps.append(Step(kind=VERIFY, seconds=0.0,
                               output="the answer had no \"User excluded:\" line: papers were described, not checked"))
-        for call in verification.calls:
-            what = (f"{call.papers} papers checked for {', '.join(subjects)}, {call.skipped} left out" if subjects
-                    else f"{call.papers} papers described")
-            flags = ("; retried" if call.retried else "") + ("; FAILED, papers kept unchecked" if call.failed else "")
-            steps.append(Step(kind=VERIFY, seconds=call.seconds, cut_off=call.cut_off,
-                              output=what + flags + (f"; problems: {'; '.join(call.problems)}" if call.problems else ""),
-                              prompt_tokens=call.prompt_tokens, completion_tokens=call.completion_tokens))
+        steps += [verify_step(call, subjects) for call in verification.calls]
         return {"verification": verification, "steps": steps}
 
     def finish_node(state: State) -> State:
@@ -334,12 +365,18 @@ class GraphRun:
         run = GraphRun(llm, Tools(searcher))
         result = run.start(request)          # an Answer, or a Pause
         result = run.resume(choice)          # after a Pause: one of its options, or any other text
+        result = run.show_more()             # after an Answer, while run.papers_left: the answer with further papers
 
-    The time the user takes to choose is left out of Answer.seconds.
+    The time the user takes to choose is left out of Answer.seconds. After an Answer, run.tools.searches holds the
+    searches and run.verification the paper check (None when no papers were checked).
     """
 
     def __init__(self, llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: bool = True,
                  verify_llm: LLM | None = None, pauses: bool = True) -> None:
+        self.tools = tools
+        self.llm, self.verify_llm = llm, verify_llm or llm
+        self.answer: Answer | None = None
+        self.verification: Verification | None = None
         self.graph = build_graph(llm, tools, max_steps, summarize, verify_llm, pauses)
         # each agent call, tool round and pause is one graph step; the limit leaves room for detect, verify and
         # finish, and for a pause and its search after each search
@@ -358,13 +395,33 @@ class GraphRun:
         self.paused_at = None
         return self._result(self.graph.invoke(Command(resume=choice), self.config))
 
+    @property
+    def papers_left(self) -> int:
+        """The number of papers left for show_more."""
+        return len(papers_left(self.verification, self.tools)) if self.answer and self.verification else 0
+
+    def show_more(self) -> Answer:
+        """The answer with the next papers of the same search."""
+        if not self.papers_left:
+            raise RuntimeError("there are no further papers")
+        old, check = self.answer, self.verification
+        call = describe_more(shown_request(old.request), check, self.tools, self.verify_llm,
+                             excluded_topics(self.tools.searches))
+        steps = old.steps + ([verify_step(call, check.subjects)] if call else [])
+        self.answer = finish(old.request, old.model_text, old.stopped, steps, old.searches, self.tools, self.llm, True,
+                             time.perf_counter(), verification=check)
+        self.answer.seconds = round(old.seconds + (call.seconds if call else 0), 2)
+        return self.answer
+
     def _result(self, state: dict) -> Answer | Pause:
         if state.get("__interrupt__"):
             self.paused_at = time.perf_counter()
             asked = state["__interrupt__"][0].value
             return Pause(asked["question"], asked["options"])
+        self.verification = state.get("verification")
         answer = state["answer"]
         answer.seconds = round(answer.seconds - self.waited, 2)
+        self.answer = answer
         return answer
 
 

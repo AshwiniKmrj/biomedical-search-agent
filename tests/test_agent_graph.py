@@ -12,8 +12,8 @@ import pytest
 
 import test_agent as manual
 from rag.agent import MAX_SEARCHES, Answer, run_agent
-from rag.agent_graph import (CHOSEN_NOTE, KEEP, KEEP_NOTE, NO, SEARCH_QUESTION, TYPED_NOTE, YES, YES_NOTE,
-                             GraphRun, Pause, build_graph, run_graph_agent)
+from rag.agent_graph import (CHOSEN_NOTE, MEANING, MEANING_NOTE, NO, NO_EXCLUSION, SEARCH_QUESTION, STOP, STOP_NOTE,
+                             TYPED_NOTE, YES, YES_NOTE, GraphRun, Pause, build_graph, run_graph_agent)
 from rag.search import SearchResult
 from rag.tools import Search
 from test_agent import *  # noqa: F401,F403  (the loop's tests, collected again for the graph)
@@ -127,28 +127,28 @@ def test_a_search_with_no_papers_pauses_with_the_changes_that_find_some():
     run = GraphRun(FakeLLM(ZERO), PauseTools(0, counts=COUNTS), summarize=False)
     pause = run.start("A and B but not C")
     assert isinstance(pause, Pause)
-    assert pause.question.startswith("No paper is on all of: A, B, without C.")
-    # "Drop A" finds no papers: not offered
-    assert pause.options == ["Drop B (12 papers)", "Stop excluding C (1 paper)", "Any of A, B (30 papers)", KEEP]
+    assert pause.question.startswith("No paper is labelled with all of these topics: **A**, **B**, leaving out **C**.")
+    # "Only B" finds no papers: not offered
+    assert pause.options == [MEANING, "Only A (12 papers)", "Allow C (1 paper)", "A or B (30 papers)", STOP]
 
 
 def test_the_chosen_change_runs_as_a_search_then_the_agent_answers():
     tools, llm = PauseTools(0, 1, counts=COUNTS), FakeLLM(ZERO, answer("User excluded: none\nOne paper."), DESCRIBE)
     run = GraphRun(llm, tools)
     run.start("A and B but not C")
-    result = run.resume("Stop excluding C (1 paper)")
+    result = run.resume("Allow C (1 paper)")
     assert isinstance(result, Answer) and result.model_text == "One paper." and result.searches == 2
     assert tools.calls[-1] == ("search_all_topics", '{"topics": ["A", "B"]}')  # the graph's call, not the model's
     assert tools.exclusion_rule_dropped
     sent = llm.requests[1]  # what the agent saw after the user's choice
-    assert sent[-3] == {"role": "user", "content": CHOSEN_NOTE.format(label="Stop excluding C (1 paper)")}
+    assert sent[-3] == {"role": "user", "content": CHOSEN_NOTE.format(label="Allow C (1 paper)")}
     assert sent[-2]["tool_calls"][0]["function"]["name"] == "search_all_topics"
     assert sent[-1]["role"] == "tool" and sent[-1]["content"] == "1 papers pass"
     assert [s.kind for s in result.steps].count("pause") == 1
 
 
-def test_keep_as_is_and_a_typed_answer_go_to_the_agent():
-    for choice, note in [(KEEP, KEEP_NOTE), ("only reviews please", TYPED_NOTE.format(text="only reviews please"))]:
+def test_stop_and_a_typed_answer_go_to_the_agent():
+    for choice, note in [(STOP, STOP_NOTE), ("only reviews please", TYPED_NOTE.format(text="only reviews please"))]:
         tools, llm = PauseTools(0, counts=COUNTS), FakeLLM(ZERO, answer("No papers."))
         run = GraphRun(llm, tools, summarize=False)
         run.start("A and B but not C")
@@ -200,3 +200,43 @@ def test_waiting_for_the_user_is_not_counted_in_the_seconds():
     run.start("what should I take for my headache?")
     run.paused_at -= 100  # the user took 100 s to choose
     assert run.resume(NO).seconds < 100
+
+
+def test_search_by_meaning_goes_to_the_agent_and_lifts_the_exclusion_rule():
+    """The papers of a search by meaning are still checked for the excluded subject."""
+    tools = PauseTools(0, 1, counts=COUNTS)
+    llm = FakeLLM(ZERO, call("search_by_description", '{"description": "A and B"}'),
+                  answer("User excluded: C\nOne paper."), answer('{"1": {"excluded": "C"}}'))
+    run = GraphRun(llm, tools)
+    run.start("A and B but not C")
+    result = run.resume(MEANING)
+    assert llm.requests[1][-1] == {"role": "user", "content": MEANING_NOTE}
+    assert tools.exclusion_rule_dropped and tools.calls[-1][0] == "search_by_description"
+    assert result.skipped == {"relish:1": "C"}
+
+
+# ----- an excluded subject that no search excluded -----
+
+EXCLUDED_C = "User excluded: C\nPapers on A."
+
+
+def test_an_exclusion_no_search_applied_is_sent_back_once():
+    tools = PauseTools(5, 5)
+    llm = FakeLLM(call(), answer(EXCLUDED_C), call("search_all_topics_excluding", '{"topics": ["A"], "excluding": ["C"]}'),
+                  answer(EXCLUDED_C), DESCRIBE)
+    result = run_graph_agent("A but not C", llm, tools)
+    assert llm.requests[2][-2:] == [{"role": "assistant", "content": EXCLUDED_C},
+                                    {"role": "user", "content": NO_EXCLUSION.format(subjects="C")}]
+    assert result.searches == 2 and [s.kind for s in result.steps].count("send_back") == 1
+
+
+def test_the_second_answer_is_accepted_when_no_topic_fits():
+    llm = FakeLLM(call(), answer(EXCLUDED_C), answer(EXCLUDED_C), DESCRIBE)
+    result = run_graph_agent("A but not C", llm, PauseTools(5))
+    assert result.model_text == "Papers on A." and result.searches == 1
+
+
+def test_an_applied_exclusion_is_not_sent_back():
+    llm = FakeLLM(call("search_all_topics_excluding", '{"topics": ["A"], "excluding": ["C"]}'), answer(EXCLUDED_C), DESCRIBE)
+    result = run_graph_agent("A but not C", llm, PauseTools(5))
+    assert "send_back" not in [s.kind for s in result.steps]

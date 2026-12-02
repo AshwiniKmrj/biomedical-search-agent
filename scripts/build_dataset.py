@@ -3,9 +3,12 @@
 Run from the project folder:  python -I scripts/build_dataset.py
 
 Downloads (once, into data/raw/) the RELISH documents file from the Zenodo record 14801641 (277 MB), and the NFCorpus
-files from the BEIR copies on Hugging Face. The raw files are only read as data. Then writes, into data/:
+files from the BEIR copies on Hugging Face, with the papers' web addresses from the original BEIR download. The raw
+files are only read as data. Then writes, into data/:
 
-  papers.jsonl             one line per paper: id, source ("relish" or "nfcorpus"), pmid (RELISH only), title, abstract
+  papers.jsonl             one line per paper: id, source ("relish" or "nfcorpus"), pmid (RELISH only), title, abstract,
+                           link (NFCorpus only; null without a direct address), full_title (for display: the PubMed
+                           title of an NFCorpus paper whose title is cut; otherwise null)
   relish_judgments.jsonl   one line per seed paper of the RELISH test split: its judged candidates and their relevance
                            (2 relevant, 1 partial, 0 irrelevant)
   nfcorpus_queries.jsonl   one line per NFCorpus test query: its text and its judged papers with their score (2, 1)
@@ -15,9 +18,12 @@ The script imports nothing from rag/, so it can run in isolated mode (-I).
 """
 
 import csv
+import html
 import io
 import json
+import re
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -31,10 +37,12 @@ SPLIT = "test"  # the RELISH split used for evaluation
 
 ZENODO = "https://zenodo.org/api/records/14801641/files/{}/content"
 HF = "https://huggingface.co/datasets/BeIR"
+PUBMED_API = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 DOWNLOADS = {
     RAW / "relish" / "relish_documents.tsv": ZENODO.format("relish_documents.tsv"),
     RAW / "relish" / "relish_ground_truth_split_datasets.zip": ZENODO.format("relish_ground_truth_split_datasets.zip"),
     RAW / "nfcorpus" / "corpus.parquet": f"{HF}/nfcorpus/resolve/main/corpus/corpus-00000-of-00001.parquet",
+    RAW / "nfcorpus" / "nfcorpus.zip": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip",
     RAW / "nfcorpus" / "queries.parquet": f"{HF}/nfcorpus/resolve/main/queries/queries-00000-of-00001.parquet",
     RAW / "nfcorpus" / "qrels_test.tsv": f"{HF}/nfcorpus-qrels/resolve/main/test.tsv",
 }
@@ -88,7 +96,8 @@ def read_relish() -> tuple[list[dict], list[dict]]:
           f"dropped: {len(needed) - len(usable)}")
 
     papers = [
-        {"id": f"relish:{pmid}", "source": "relish", "pmid": pmid, "title": t, "abstract": a}
+        {"id": f"relish:{pmid}", "source": "relish", "pmid": pmid, "title": t, "abstract": a, "link": None,
+         "full_title": None}
         for pmid, (t, a) in sorted(usable.items())
     ]
     judged: dict[str, dict[str, int]] = {}
@@ -103,16 +112,60 @@ def read_relish() -> tuple[list[dict], list[dict]]:
     return papers, judgments
 
 
+def paper_link(url: str) -> str | None:
+    """The PubMed or PubMed Central page for an address in the BEIR file; None for a keyword search."""
+    pmid = re.search(r"/pubmed/\s*(\d+)|/pmc/articles/pmid/(\d+)|[?&]term=(\d+)(?:\[uid\])?$", url)
+    if pmid:
+        return f"https://pubmed.ncbi.nlm.nih.gov/{int(next(filter(None, pmid.groups())))}/"
+    pmc = re.search(r"/pmc/articles/(PMC\d+)", url)
+    return f"https://pmc.ncbi.nlm.nih.gov/articles/{pmc.group(1)}/" if pmc else None
+
+
+def pubmed_titles(pmids: list[str]) -> dict[str, str]:
+    """Titles from the PubMed API, by PMID. Fetched once, then read from data/raw/nfcorpus/pubmed_titles.json."""
+    path = RAW / "nfcorpus" / "pubmed_titles.json"
+    if not path.exists():
+        titles = {}
+        for start in range(0, len(pmids), 100):
+            response = requests.post(PUBMED_API, timeout=60, data={"db": "pubmed", "retmode": "json",
+                                                                   "id": ",".join(pmids[start:start + 100])})
+            response.raise_for_status()
+            titles |= {k: v["title"] for k, v in response.json()["result"].items() if k != "uids" and v.get("title")}
+            time.sleep(0.5)  # the API allows 3 requests a second
+        path.write_text(json.dumps(titles, ensure_ascii=False, indent=1), encoding="utf-8")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def add_full_titles(papers: list[dict]) -> None:
+    """Set full_title for papers whose title ends in "...", when the PubMed title starts with the same words."""
+    def letters(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+    cut = {p["id"]: m.group(1) for p in papers if p["title"].endswith("...")
+           and (m := re.search(r"pubmed\.ncbi\.nlm\.nih\.gov/(\d+)/", p["link"] or ""))}
+    titles = pubmed_titles(sorted(set(cut.values())))
+    for p in papers:
+        full = " ".join(html.unescape(re.sub(r"</?\w+>", "", titles.get(cut.get(p["id"]), ""))).split())
+        if full and letters(full).startswith(letters(p["title"])):
+            p["full_title"] = full
+    print(f"NFCorpus: {sum(p['title'].endswith('...') for p in papers)} cut titles, "
+          f"{sum(p['full_title'] is not None for p in papers)} with the full title from PubMed")
+
+
 def read_nfcorpus() -> tuple[list[dict], list[dict]]:
     """Papers and test queries of NFCorpus."""
     corpus = pq.read_table(RAW / "nfcorpus" / "corpus.parquet").to_pylist()
+    lines = zipfile.ZipFile(RAW / "nfcorpus" / "nfcorpus.zip").read("nfcorpus/corpus.jsonl").decode("utf-8").split("\n")
+    links = {d["_id"]: paper_link(d["metadata"].get("url", "")) for d in map(json.loads, filter(str.strip, lines))}
     papers = []
     for d in corpus:
         title, abstract = (d.get("title") or "").strip(), (d.get("text") or "").strip()
         if title and abstract:
             papers.append({"id": f"nfcorpus:{d['_id']}", "source": "nfcorpus", "pmid": None,
-                           "title": title, "abstract": abstract})
-    print(f"NFCorpus: {len(corpus)} papers, {len(papers)} with both title and abstract")
+                           "title": title, "abstract": abstract, "link": links.get(d["_id"]), "full_title": None})
+    add_full_titles(papers)
+    print(f"NFCorpus: {len(corpus)} papers, {len(papers)} with both title and abstract, "
+          f"{sum(p['link'] is not None for p in papers)} with a link")
 
     kept_ids = {p["id"] for p in papers}
     texts = {q["_id"]: q["text"].strip() for q in pq.read_table(RAW / "nfcorpus" / "queries.parquet").to_pylist()}

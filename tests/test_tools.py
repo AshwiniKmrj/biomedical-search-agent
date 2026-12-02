@@ -54,7 +54,8 @@ def test_abstract_tools_need_pasted_text(tools, seed):
     tools.start("papers like this one")
     tools.show(tools.searcher.dims_of)
     for name, args in [("search_by_abstract", {}), ("search_by_abstract_with_topics", {"topics": [seed[1][0]]}),
-                       ("search_by_abstract_excluding", {"excluding": [seed[1][0]]})]:
+                       ("search_by_abstract_excluding", {"excluding": [seed[1][0]]}),
+                       ("search_by_abstract_with_topics_excluding", {"topics": [seed[1][0]], "excluding": [seed[1][1]]})]:
         assert tools.run(name, json.dumps(args)) == (f"error: {name} is for a pasted abstract, and this request "
                                                      f"contains none. Use another tool.")
     assert not tools.run("search_by_description", json.dumps({"description": "x"})).startswith("error")
@@ -80,12 +81,14 @@ def detected_names(text: str) -> list[str]:
     return [line[2:].split(": ", 1)[0] for line in text.splitlines()[1:]]
 
 
-def test_start_lists_the_strongest_topics_by_name(tools, seed):
-    text = tools.start("a request")
+def test_start_lists_the_strongest_topics_of_a_pasted_abstract_only(tools, seed):
+    assert tools.start("a request") == "" and tools.shown == set()  # topic names come from find_topics
+    text = tools.start(PASTED)
     lines = text.splitlines()
     assert lines[0] == "Topics detected in the request, strongest first:" and len(lines) == 6
     assert all(line.startswith("- ") for line in lines[1:])
     assert seed[1][0] in detected_names(text)  # the paper's strongest topic is among the request's top topics
+    assert all(name_key(n) in tools.shown for n in detected_names(text))  # usable in searches
 
 
 def test_topic_lines_carry_the_description(tools):
@@ -168,7 +171,7 @@ def test_loosening_all_to_any_keeps_the_all_papers_first(db, tools):
     assert loose.loosened_from is strict and 2 <= n <= 4 and len(loose.result.results) == 5
     assert [p.id for p in loose.result.results[:n]] == [p.id for p in strict.result.results]
     assert (f"; loosened from search 1: {strict.result.papers_kept} of them pass all of the topics; shown: those "
-            f"{n} first, then the top {5 - n} of the rest.") in out.splitlines()[0]
+            f"{n} first, then {5 - n} of the rest, alternating between the topics.") in out.splitlines()[0]
     assert search_label(loose).endswith(f", {strict.result.papers_kept} on all of them")
     assert plain_label(loose).endswith(f"matched, {strict.result.papers_kept} on all of them")
     # the further papers kept for verify_and_describe follow the shown ones, the all-topics papers still first
@@ -189,12 +192,12 @@ def test_loosening_with_no_paper_on_all_topics_says_0(db, tools):
     tools.run("search_all_topics_excluding", json.dumps({"topics": [rare, other], "excluding": ["Meta Analysis"]}))
     out = tools.run("search_any_topic_excluding", json.dumps({"topics": [rare, other], "excluding": ["Meta Analysis"]}))
     assert tools.searches[0].result.papers_kept == 0 and tools.searches[1].loosened_from is tools.searches[0]
-    assert "0 of them pass all of the topics; shown: those 0 first, then the top 5 of the rest" in out
+    assert "0 of them pass all of the topics; shown: those 0 first, then 5 of the rest, alternating between the topics" in out
     assert plain_label(tools.searches[1]).endswith(", 0 on all of them")
 
 
 def test_topic_results_are_boosted_and_in_score_order(tools, seed):
-    out = tools.run("search_any_topic", json.dumps({"topics": seed[1][:2]}))
+    out = tools.run("search_all_topics", json.dumps({"topics": seed[1][:1]}))
     scores = [float(line.split(" | ")[2].removeprefix("score ")) for line in lines(out)]
     assert len(scores) == 5 and scores == sorted(scores, reverse=True)
     assert all("boost:" in line for line in lines(out))
@@ -260,7 +263,7 @@ def test_abstract_excluding_leaves_the_topic_out_without_a_boost(tools, seed):
     ("search_any_topic", '{"topics": ["x"]}', "needs 2 to 5 names, got 1"),
     ("search_by_description", '{"description": "  "}', "non-empty string"),
     ("search_by_description", json.dumps({"description": "x" * 501}), "at most 500"),
-    ("search_all_topics", '{"topics": ["no such topic xyz"]}', "call find_topics first"),
+    ("search_all_topics", '{"topics": ["no such topic xyz"]}', "Look up each part of the request with find_topics first"),
 ])
 def test_bad_calls_return_an_error_text(tools, name, arguments, message):
     out = tools.run(name, arguments)
@@ -273,21 +276,23 @@ def test_a_topic_cannot_be_wanted_and_excluded(tools, seed):
     assert out.startswith("error:") and "both wanted and excluded" in out
 
 
-def test_only_names_the_model_was_shown_reach_a_search(db, seed):
-    """Shown: the detected topics, find_topics answers and the topics of papers in search results."""
+def test_only_looked_up_names_reach_a_search(db, seed):
+    """Usable names: find_topics answers (and the detected topics of a pasted abstract), not paper topics."""
     s = load_settings()
     t = Tools(Searcher(db, embed=lambda text: seed[0], strong=s.topic_strong, soft=s.topic_soft))
-    detected = detected_names(t.start("a request"))
-    hidden = next(label for label in t.searcher.dims_of if name_key(label) not in t.shown)
-    out = t.run("search_all_topics_excluding", json.dumps({"topics": [detected[0]], "excluding": [hidden, "made up"]}))
-    assert out == (f"error: in excluding: not from the detected topics, a find_topics answer or a search result: "
-                   f"{hidden!r}, 'made up'\n{LOOKUP_FIRST_HINT}") and t.searches == []
-    found = t.run(LOOKUP, json.dumps({"phrase": hidden}))
-    assert hidden in found  # its own name is the closest by spelling
-    assert not t.run("search_all_topics_excluding", json.dumps({"topics": [detected[0]],
-                                                                 "excluding": [hidden.upper()]})).startswith("error")
+    t.start("a request")
+    wanted, excluded = seed[1][:2]
+    out = t.run("search_all_topics_excluding", json.dumps({"topics": [wanted], "excluding": [excluded, "made up"]}))
+    assert out == (f"error: in topics: not from a find_topics answer: {wanted!r}\n"
+                   f"in excluding: not from a find_topics answer: {excluded!r}, 'made up'\n{LOOKUP_FIRST_HINT}")
+    assert t.searches == []
+    for name in (wanted, excluded):
+        assert name in t.run(LOOKUP, json.dumps({"phrase": name}))  # its own name is the closest by spelling
+    assert not t.run("search_all_topics_excluding", json.dumps({"topics": [wanted],
+                                                                 "excluding": [excluded.upper()]})).startswith("error")
     in_results = {x for p in t.searches[-1].result.results for x in p.topics_strong + p.topics_soft}
-    assert all(name_key(x) in t.shown for x in in_results)
+    assert not any(name_key(x) in t.shown for x in in_results - set(t.searcher.closest_topics(wanted, 5))
+                   - set(t.searcher.closest_topics(excluded, 5)))
 
 
 # ----- the lookup -----
@@ -346,7 +351,7 @@ def test_a_repeated_search_does_not_run_again(tools, seed):
 
 # ----- schemas and output size -----
 def test_every_schema_requires_all_its_arguments_and_check_accepts_a_valid_call():
-    assert len(NAMES) == 9 == len(set(NAMES)) and LOOKUP in NAMES
+    assert len(NAMES) == 10 == len(set(NAMES)) and LOOKUP in NAMES
     for s in SCHEMAS:
         params = s["function"]["parameters"]
         assert params["required"] == list(params["properties"])
@@ -364,10 +369,10 @@ def test_changes_of_an_all_topics_search_with_an_exclusion():
     found = [(c.label, c.tool, c.arguments) for c in
              changes("search_all_topics_excluding", {"topics": ["A", "B"], "excluding": ["C"]})]
     assert found == [
-        ("Drop A", "search_all_topics_excluding", {"topics": ["B"], "excluding": ["C"]}),
-        ("Drop B", "search_all_topics_excluding", {"topics": ["A"], "excluding": ["C"]}),
-        ("Stop excluding C", "search_all_topics", {"topics": ["A", "B"]}),  # no exclusion left: the plain tool
-        ("Any of A, B", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C"]}),
+        ("Only B", "search_all_topics_excluding", {"topics": ["B"], "excluding": ["C"]}),
+        ("Only A", "search_all_topics_excluding", {"topics": ["A"], "excluding": ["C"]}),
+        ("Allow C", "search_all_topics", {"topics": ["A", "B"]}),  # no exclusion left: the plain tool
+        ("A or B", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C"]}),
     ]
 
 
@@ -375,8 +380,8 @@ def test_changes_keep_the_other_exclusions():
     found = changes("search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C", "D"]})
     # topics of an "any of" search are not dropped: fewer topics cannot find more papers
     assert [(c.label, c.tool, c.arguments) for c in found] == [
-        ("Stop excluding C", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["D"]}),
-        ("Stop excluding D", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C"]}),
+        ("Allow C", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["D"]}),
+        ("Allow D", "search_any_topic_excluding", {"topics": ["A", "B"], "excluding": ["C"]}),
     ]
 
 
@@ -393,3 +398,13 @@ def test_count_matches_the_papers_a_search_passes(tools, seed):
                        ("search_all_topics_excluding", {"topics": [a], "excluding": [b]})]:
         tools.run(name, json.dumps(args))
         assert tools.count(name, args) == tools.searches[-1].result.papers_kept
+
+
+def test_abstract_with_topics_excluding_keeps_one_topic_and_leaves_out_the_other(tools, seed):
+    a, b = seed[1][:2]
+    out = tools.run("search_by_abstract_with_topics_excluding", json.dumps({"topics": [a], "excluding": [b]}))
+    assert lines(out) and all(carries(line, a) and not carries(line, b) for line in lines(out))
+    assert search_label(tools.searches[-1]).startswith(
+        f"search_by_abstract_with_topics_excluding (similar to the pasted abstract, any of: {a}; none of: {b}): ")
+    assert plain_label(tools.searches[-1]).startswith(
+        "papers similar to the pasted abstract, on the same subjects, with exclusions: ")

@@ -307,3 +307,39 @@ def test_unknown_source(searcher):
 def test_unknown_seed_id(searcher):
     with pytest.raises(ValueError, match="no paper with id or PMID"):
         searcher.similar_papers("relish:0")
+
+
+def carried(paper) -> set[str]:
+    return set(paper.topics_strong + paper.topics_soft)
+
+
+def test_balanced_any_of_alternates_between_topics_that_share_no_paper(db, searcher, seed):
+    """The two topics take turns."""
+    own = sorted(seed[2])[0]
+    other = next(t for t in searcher.dims_of if t != own and searcher.count_papers(all_of=[own, t]) == 0
+                 and searcher.count_papers(all_of=[t]) >= 10)
+    result = searcher.topic_search(seed[1], any_of=[own, other], k=6, more=4, balanced=True)
+    places = [own in carried(p) for p in result.results + result.more]
+    assert places[:6] == [True, False] * 3
+    assert result.papers_kept == searcher.count_papers(any_of=[own, other])
+    assert "alternating between the topics" in result.note
+    assert not any("boost" in p.explanation for p in result.results)  # the place is not due to the boost
+
+
+def test_balanced_any_of_puts_papers_on_several_topics_first_and_keeps_exclusions(db, searcher):
+    vector, strong, soft = db.execute(
+        "SELECT embedding, topics_strong, topics_soft FROM papers "
+        "WHERE cardinality(topics_strong) + cardinality(topics_soft) >= 3 ORDER BY id LIMIT 1").fetchone()
+    a, b, c = (strong + soft)[:3]
+    result = searcher.topic_search(vector, any_of=[a, b], k=10, more=10, balanced=True)
+    assert {a, b} <= carried(result.results[0])  # the paper itself is the nearest and carries both
+    ids = [p.id for p in result.results + result.more]
+    assert len(ids) == len(set(ids))
+    without = searcher.topic_search(vector, any_of=[a, b], none_of=[c], k=10, balanced=True)
+    assert without.results and not any(c in carried(p) for p in without.results)
+
+
+def test_balanced_changes_nothing_with_one_topic(searcher, seed):
+    topic = sorted(seed[2])[0]
+    plain, balanced = (searcher.topic_search(seed[1], any_of=[topic], k=5, balanced=b) for b in (False, True))
+    assert plain.results == balanced.results and plain.note == balanced.note

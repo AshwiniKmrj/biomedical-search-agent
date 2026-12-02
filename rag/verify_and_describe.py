@@ -193,11 +193,55 @@ def verify_and_describe(request: str, subjects: list[str], tools: Tools, llm: LL
     return verification
 
 
-def result_lines(verification: Verification, skipped: list[tuple[Paper, str]], shown: list[Paper]) -> list[str]:
-    """What users see under the search for the excluded subjects: one line per subject, no counts or titles."""
+def papers_left(verification: Verification, tools: Tools) -> list[Paper]:
+    """The papers of the shown search that are neither shown nor left out yet."""
+    search = final_search(tools.searches)
+    if search is None:
+        return []
+    left_out = {p.id for p, _ in verification.skipped.get(tools.searches.index(search), [])}
+    seen = left_out | {p.id for p in search.result.results}
+    return [p for p in search.result.more if p.id not in seen]
+
+
+def describe_more(request: str, verification: Verification, tools: Tools, llm: LLM, excluded_topics: list[str],
+                  n: int = K) -> Call | None:
+    """Check and describe the next n papers and add them to the shown search.
+
+    Returns the model call; None if the papers were already described, so no call was made.
+    """
+    batch = papers_left(verification, tools)[:n]
+    new = [p for p in batch if p.id not in verification.sentences]
+    call, verdicts = None, {}
+    if new:
+        call, verdicts, sentences = check_papers(request, verification.subjects, new,
+                                                 tools.abstracts([p.id for p in new]), excluded_topics, llm)
+        verification.calls.append(call)
+        verification.sentences |= sentences
+        if call.failed and verification.subjects:
+            verification.unchecked |= {p.id for p in new}
+    search = final_search(tools.searches)
+    skipped = [(p, verdicts[p.id]) for p in batch if verdicts.get(p.id)]
+    if skipped:
+        verification.skipped.setdefault(tools.searches.index(search), []).extend(skipped)
+    search.result.results = search.result.results + [p for p in batch if not verdicts.get(p.id)]
+    return call
+
+
+def result_lines(verification: Verification, skipped: list[tuple[Paper, str]], shown: list[Paper],
+                 found: int = 0) -> list[str]:
+    """What users see under the search for the excluded subjects: one line per subject, no counts or titles.
+
+    When every checked paper was left out, one line says how many were checked, and whether the search found more
+    (found: the papers the search passed).
+    """
     if not verification.subjects:
         return []
     left_out = {s for _, s in skipped}
+    if skipped and not shown:
+        about = " or ".join(s for s in verification.subjects if s in left_out)
+        if found > len(skipped):
+            return [f"The {len(skipped)} closest papers were all about {about}. The others were not checked."]
+        return [f"All papers found were about {about}."]
     unchecked = [p for p in shown if p.id in verification.unchecked]
     lines = [f"Papers about {s} were left out." if s in left_out else f"No paper here is about {s}."
              for s in verification.subjects if s in left_out or not unchecked]

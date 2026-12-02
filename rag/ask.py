@@ -49,7 +49,7 @@ def ask_with_pauses(run: GraphRun, request: str) -> Answer:
     """Run one request; at each pause, show the question and options and read the user's choice."""
     result = run.start(request)
     while isinstance(result, Pause):
-        print(f"\n{result.question}")
+        print("\n" + result.question.replace("**", ""))  # the question is Markdown
         for n, option in enumerate(result.options, start=1):
             print(f"  {n}. {option}")
         text = ""
