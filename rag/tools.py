@@ -4,18 +4,19 @@
     topics_text = tools.start(request)          # fixed first step: embed the request, list its strongest topics
     output = tools.run(name, arguments_json)    # one tool call; always returns text, errors included
 
-Topic tools filter on topics (a topic counts when strong or soft for the paper), rank the papers that pass by
-similarity to the request, then boost papers that carry the wanted topics. Choosing the tool is the agent's
-decision; the arguments are only lists of topic names or one text, and every one is checked before a query runs.
+Topic tools keep the papers that carry the wanted topics (strong or soft), rank them by similarity to the
+request, then boost papers that carry the wanted topics. Each tool takes only lists of topic names or one text,
+and every argument is checked before a query runs.
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from rag.db import as_array
 from rag.search import Paper, SearchResult, Searcher
 
-K = 5  # papers per search
+K = 5  # papers per search shown to the model and the user
+POOL = 28  # papers each search keeps: the K shown and further ones, for the checks of verify_and_describe
 LONG_REQUEST = 80  # words; a longer request contains pasted text (an abstract)
 TOP_TOPICS = 5  # detected topics shown to the agent
 CLOSEST = 5  # topic names find_topics answers with
@@ -26,14 +27,14 @@ MAX_DESCRIPTION = 500  # characters
 SHOWN_NOTE = "(These papers are shown to the user automatically. Do not repeat them in your answer.)"
 REPEATED = "repeated search:"  # start of the reply to a search that was already run; not an error, not a search
 # last line of a find_topics answer
-NO_TOPIC_HINT = ("To search for a part, use a name only if it means that part. To exclude a part, list every name that "
+NO_TOPIC_HINT = ("Hint: To search for a part, use a name only if it means that part. To exclude a part, list every name that "
                  "is about the excluded subject, wholly or in part, and no name about a different subject, even a "
                  "similar one. If none fits, leave the part out of the search and say so.")
 # last line of the error for a search without an exclusion after a search with one
-KEEP_EXCLUSION_HINT = ("Every search after a search with an exclusion must also exclude: use a tool whose name ends "
+KEEP_EXCLUSION_HINT = ("Hint: Every search after a search with an exclusion must also exclude: use a tool whose name ends "
                        "in _excluding.")
 # last line of the error for a name the model has not been shown
-LOOKUP_FIRST_HINT = ("Use topic names exactly as in the detected topics, a find_topics answer or a search result; for "
+LOOKUP_FIRST_HINT = ("Hint: Use topic names exactly as in the detected topics, a find_topics answer or a search result; for "
                      "any other name, call find_topics first.")
 
 TOPIC_NAME = {"type": "string",
@@ -105,8 +106,10 @@ PARAMETERS = {s["function"]["name"]: s["function"]["parameters"] for s in SCHEMA
 
 def check_arguments(schema: dict, args) -> list[str]:
     """Problems with the arguments of one call, as short sentences the model can act on; empty if they fit.
-    Covers what our schemas use: required, no unknown names, non-empty strings with a length cap, lists of
-    non-empty strings with a size range."""
+
+    Checks what the schemas use: required arguments, no unknown names, non-empty strings with a length cap, and
+    lists of non-empty strings with a size range.
+    """
     if not isinstance(args, dict):
         return ["arguments must be a JSON object"]
     props = schema["properties"]
@@ -130,16 +133,39 @@ def check_arguments(schema: dict, args) -> list[str]:
 
 @dataclass
 class Search:
-    """One successful search of a request, kept for the answer's paper lists."""
+    """One successful search of a request, kept for the answer's paper lists.
+
+    loosened_from: for an "any topic" search, the "all topics" search it loosened; that search's papers come first.
+    """
     tool: str
     arguments: dict
     result: SearchResult
+    loosened_from: "Search | None" = None
+
+
+# an "any topic" search after the "all topics" search with the same topics and exclusions loosens it
+LOOSENS = {"search_any_topic": "search_all_topics", "search_any_topic_excluding": "search_all_topics_excluding"}
+
+
+def merged(strict: SearchResult, loose: SearchResult, k: int) -> SearchResult:
+    """The papers of the strict search first, then the loose search's other papers: k shown, the rest kept."""
+    first = strict.results + strict.more
+    ids = {p.id for p in first}
+    papers = (first + [p for p in loose.results + loose.more if p.id not in ids])[:POOL]
+    return replace(loose, results=papers[:k], more=papers[k:])
+
+
+def final_search(searches: list[Search]) -> Search | None:
+    """The search the answer shows: the last one that found papers, else the last one; None without searches."""
+    with_papers = [s for s in searches if s.result.results]
+    return (with_papers or searches or [None])[-1]
 
 
 class Tools:
     def __init__(self, searcher: Searcher, k: int = K) -> None:
         self.searcher = searcher
         self.k = k
+        self.more = max(0, POOL - k)  # further papers each search keeps after the k shown
         self.request_vector = None
         self.searches: list[Search] = []
         self.shown: set[str] = set()  # topic names the model has been shown in this request, lower case
@@ -158,10 +184,9 @@ class Tools:
 
     # ----- fixed first step -----
     def start(self, request: str) -> str:
-        """Embed the request (kept for the topic tools) and list its strongest topics for the first message.
+        """Embed the request for the topic tools, and list its strongest topics for the first message.
 
-        Names only, strongest first: the model needs the exact names for the topic tools. No values or levels:
-        a short request's topic values are low, and a level such as "weak" invites the model to leave that part out.
+        Each line has a topic name and its description, strongest first. No values or levels are shown.
         """
         if not request.strip():
             raise ValueError("the request is empty")
@@ -210,12 +235,28 @@ class Tools:
             result = getattr(self, f"_{name}")(**args)
         except ValueError as exc:  # a topic both wanted and excluded
             return f"error: {exc}"
-        self.searches.append(Search(name, args, result))
+        strict = self.loosened(name, args)
+        if strict:
+            head = result.note.split("; shown:")[0]  # "N papers pass (any of: ...)"
+            result = merged(strict.result, result, self.k)
+            first = len(strict.result.results)
+            result.note = (f"{head}; loosened from search {self.searches.index(strict) + 1}: "
+                           f"{strict.result.papers_kept} of them pass all of the topics; shown: those {first} first, "
+                           f"then the top {len(result.results) - first} of the rest")
+            if len(result.results) < self.k:
+                result.note += f"; only {len(result.results)} of the {self.k} asked for"
+        self.searches.append(Search(name, args, result, loosened_from=strict))
         self.excluded = self.excluded or bool(args.get("excluding"))
         self.show(t for p in result.results for t in p.topics_strong + p.topics_soft)
         output = cut(format_result(name, result))
         # a reminder right where the model writes next is followed more reliably than one in the system prompt
         return f"{output}\n{SHOWN_NOTE}" if result.results else output
+
+    def loosened(self, name: str, args: dict) -> Search | None:
+        """The latest "all topics" search that this "any topic" call loosens: same topics, same exclusions."""
+        strict_tool = LOOSENS.get(name)
+        return next((s for s in reversed(self.searches)
+                     if strict_tool and same_search(s.tool, s.arguments, strict_tool, args)), None)
 
     # ----- the tools -----
     def find_topics(self, phrase: str) -> str:
@@ -225,8 +266,9 @@ class Tools:
             return f"No topic names found for {phrase!r}.\n{NO_TOPIC_HINT}"
         return f"Closest topics to {phrase!r}, closest first:\n" + self.described(names) + f"\n{NO_TOPIC_HINT}"
 
+    # Each search shows self.k papers and keeps self.more further ones in the same ranking.
     def _topics(self, **condition) -> SearchResult:
-        return self.searcher.topic_search(self._request(), k=self.k, **condition)
+        return self.searcher.topic_search(self._request(), k=self.k, more=self.more, **condition)
 
     def _search_all_topics(self, topics):
         return self._topics(all_of=topics)
@@ -242,13 +284,13 @@ class Tools:
 
     # The pasted abstract is the request, already embedded by start(), so the model does not copy it into the call.
     def _search_by_abstract(self):
-        return self.searcher.nearest_papers(self._request(), k=self.k, other="abstract")
+        return self.searcher.nearest_papers(self._request(), k=self.k, more=self.more, other="abstract")
 
     def _search_by_abstract_with_topics(self, topics):
-        return self.searcher.topic_search(self._request(), any_of=topics, k=self.k, other="abstract")
+        return self._topics(any_of=topics, other="abstract")
 
     def _search_by_abstract_excluding(self, excluding):
-        return self.searcher.topic_search(self._request(), none_of=excluding, k=self.k, other="abstract")
+        return self._topics(none_of=excluding, other="abstract")
 
     def _request(self):
         if self.request_vector is None:
@@ -256,7 +298,7 @@ class Tools:
         return self.request_vector
 
     def _search_by_description(self, description):
-        return self.searcher.nearest_papers(self.searcher.embed(description), k=self.k)
+        return self.searcher.nearest_papers(self.searcher.embed(description), k=self.k, more=self.more)
 
     # ----- for the answer -----
     def abstracts(self, ids: list[str]) -> dict[str, str]:
@@ -309,7 +351,12 @@ def search_label(search: Search) -> str:
         matched = f"{r.papers_kept} {'paper' if r.papers_kept == 1 else 'papers'} matched"
     else:
         matched = f"the {len(r.results)} nearest papers"
-    return f"{search.tool} ({condition}): {matched}"
+    return f"{search.tool} ({condition}): {matched}{on_all(search)}"
+
+
+def on_all(search: Search) -> str:
+    """For a loosened search: how many of its papers matched all of the topics."""
+    return f", {search.loosened_from.result.papers_kept} on all of them" if search.loosened_from else ""
 
 
 def answer_list(search: Search) -> str:
@@ -321,8 +368,7 @@ def answer_list(search: Search) -> str:
 
 
 def plain_label(search: Search) -> str:
-    """What a search looked for, without topic names (users may not agree with a label; the names are in the
-    details view)."""
+    """What a search looked for, in plain words without topic names (the names are in the details view)."""
     a, r = search.arguments, search.result
     if search.tool.startswith("search_all_topics"):
         what = "papers on all of the subjects"
@@ -337,7 +383,7 @@ def plain_label(search: Search) -> str:
     if "excluding" in a:
         what += ", with exclusions"
     matched = f"{r.papers_kept} matched" if r.mode_used == "topics" else f"the {len(r.results)} nearest"
-    return f"{what}: {matched}"
+    return f"{what}: {matched}{on_all(search)}"
 
 
 def plain_list(search: Search, sentences: dict[str, str]) -> str:

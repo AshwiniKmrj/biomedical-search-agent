@@ -34,10 +34,12 @@ class FakeLLM:
 NUMBERED = {"1": paper(1), "2": paper(2)}
 
 
-def test_shown_papers_last_search_first_each_once_capped():
+def test_shown_papers_are_the_final_searchs_capped():
     papers = shown_papers([search(1, 2), search(2, 3, 4, 5, 6, 7)])
     assert [p.id for p in papers] == [f"relish:{n}" for n in (2, 3, 4, 5, 6)] and len(papers) == MAX_PAPERS
-    assert [p.id for p in shown_papers([search(1), search()])] == ["relish:1"]  # a search with no papers
+    # a last search with no papers: the one before it is shown
+    assert [p.id for p in shown_papers([search(1), search()])] == ["relish:1"]
+    assert shown_papers([search()]) == [] and shown_papers([]) == []
 
 
 def test_excluded_topics_from_every_search():

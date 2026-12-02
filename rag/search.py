@@ -64,23 +64,55 @@ class SearchResult:
     note: str
     results: list[Paper] = field(default_factory=list)
     seconds: float = 0.0
+    more: list[Paper] = field(default_factory=list)  # further papers after the k shown, best first (not shown)
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 # ---------- explanation ----------
+class TopicLayout:
+    """The topic dimensions in one flat array, so values for all topics come from a few array operations."""
+
+    def __init__(self, dims_of: dict[str, list[int]]) -> None:
+        self.dims_of = dims_of
+        self.labels = list(dims_of)
+        self.flat = np.array([d for ds in dims_of.values() for d in ds], dtype=np.intp)
+        self.group = np.repeat(np.arange(len(self.labels)), [len(ds) for ds in dims_of.values()])
+        self.starts = np.concatenate([[0], np.cumsum([len(ds) for ds in dims_of.values()])[:-1]]).astype(np.intp)
+
+    def products(self, a: Vector, b: Vector) -> np.ndarray:
+        """The sum of a*b over each topic's dimensions, one value per topic."""
+        prod = a[self.flat].astype(np.float64) * b[self.flat]
+        return np.bincount(self.group, weights=prod, minlength=len(self.labels))
+
+    def strongest(self, v: Vector) -> np.ndarray:
+        """Each topic's highest dimension value."""
+        return np.maximum.reduceat(v[self.flat], self.starts)
+
+
+_LAYOUTS: dict[int, TopicLayout] = {}
+
+
+def layout(dims_of: dict[str, list[int]]) -> TopicLayout:
+    """The layout of a topic mapping, made once per mapping."""
+    found = _LAYOUTS.get(id(dims_of))
+    if found is None or found.dims_of is not dims_of:
+        found = _LAYOUTS[id(dims_of)] = TopicLayout(dims_of)
+    return found
+
+
 def topic_shares(a: Vector, b: Vector, dims_of: dict[str, list[int]]) -> dict[str, float]:
     """Signed share of each topic in the topic-level signal of two embeddings.
 
     Each topic dimension's product a*b, divided by the sum of the absolute products; dimensions with the same
     label are added up. Large positive shares are topics both texts carry.
     """
-    dims = [d for ds in dims_of.values() for d in ds]
-    total = float(np.abs(a[dims].astype(np.float64) * b[dims]).sum())
+    lay = layout(dims_of)
+    total = float(np.abs(a[lay.flat].astype(np.float64) * b[lay.flat]).sum())
     if total == 0.0:
-        return {label: 0.0 for label in dims_of}
-    return {label: float((a[ds].astype(np.float64) * b[ds]).sum()) / total for label, ds in dims_of.items()}
+        return {label: 0.0 for label in lay.labels}
+    return dict(zip(lay.labels, (lay.products(a, b) / total).tolist()))
 
 
 def explain(query: Vector, paper: Vector, dims_of: dict[str, list[int]], soft: float,
@@ -103,8 +135,9 @@ def explain(query: Vector, paper: Vector, dims_of: dict[str, list[int]], soft: f
 
     # one difference: the strongest topic that one side carries (at least soft) and the other does not;
     # a topic already shown as shared is left out (weak on one side can still give it a visible share)
-    q_val = {t: float(query[ds].max()) for t, ds in dims_of.items()}
-    p_val = {t: float(paper[ds].max()) for t, ds in dims_of.items()}
+    lay = layout(dims_of)
+    q_val = dict(zip(lay.labels, lay.strongest(query).tolist()))
+    p_val = dict(zip(lay.labels, lay.strongest(paper).tolist()))
     rest = [t for t in dims_of if t not in {name for name, _ in shared} and t not in skip]
     candidates = [(p_val[t], t, "paper only") for t in rest if p_val[t] >= soft and q_val[t] < soft]
     candidates += [(q_val[t], t, f"{other} only") for t in rest if q_val[t] >= soft and p_val[t] < soft]
@@ -261,15 +294,17 @@ class Searcher:
                             started=started, skip_title=seed_title, source=source)
 
     def topic_search(self, vector: Vector, all_of: list[str] = (), any_of: list[str] = (), none_of: list[str] = (),
-                     k: int = 5, other: str = "query") -> SearchResult:
+                     k: int = 5, other: str = "query", more: int = 0) -> SearchResult:
         """Papers passing a topic condition, nearest to the vector first, then boosted. A topic counts when it is
         strong or soft for the paper. all_of: every one (AND); any_of: at least one (OR); none_of: none (NOT).
 
         Ranking: the nearest BOOST_POOL papers that pass (or k + 10 if more), BOOST added for each wanted topic
         (all_of and any_of) that is strong for the paper and half of it for soft, then re-sorted. There is no
         fallback: if fewer than k papers pass, fewer come back and the note says so.
+
+        more: how many further papers to keep after the k shown, in the same ranking (SearchResult.more).
         """
-        check_args("filter", k)
+        check_args("filter", k + more)
         started = time.perf_counter()
         # the names as stored, whatever their case
         all_of, any_of, none_of = (self.resolve_topics(list(n)) if n else [] for n in (all_of, any_of, none_of))
@@ -279,7 +314,7 @@ class Searcher:
         if both:
             raise ValueError(f"topics both wanted and excluded: {', '.join(sorted(both))}")
 
-        params = {"q": as_array(vector), "n": max(BOOST_POOL, k + EXTRA_ROWS)}
+        params = {"q": as_array(vector), "n": max(BOOST_POOL, k + more + EXTRA_ROWS)}
         conditions = []
         for i, topic in enumerate(all_of):  # one condition per topic, so each can use the GIN indexes
             params[f"all{i}"] = [topic]
@@ -296,8 +331,9 @@ class Searcher:
             f"{SELECT} FROM papers WHERE {where} ORDER BY embedding <=> %(q)s LIMIT %(n)s", params).fetchall())
 
         wanted = all_of + any_of
-        rows = rerank(nearest, k, lambda row: sum(
+        ranked = rerank(nearest, k + more, lambda row: sum(
             BOOST if t in row[3] else BOOST / 2 if t in row[4] else 0.0 for t in wanted))
+        rows, further = ranked[:k], ranked[k:]
         parts = ([f"all of: {', '.join(all_of)}"] if all_of else []) + \
                 ([f"any of: {', '.join(any_of)}"] if any_of else []) + \
                 ([f"none of: {', '.join(none_of)}"] if none_of else [])
@@ -306,15 +342,20 @@ class Searcher:
         note = f"{kept} papers pass ({'; '.join(parts)}); shown: {shown}"
         if len(rows) < k:
             note += f"; only {len(rows)} of the {k} asked for"
+        papers = self._papers(rows + further, as_array(vector), other, boosted=bool(wanted), skip=frozenset(none_of))
         return SearchResult(mode_used="topics", papers_kept=kept, fallback=False, wanted_topics=wanted, note=note,
-                            results=self._papers(rows, as_array(vector), other, boosted=bool(wanted),
-                                                 skip=frozenset(none_of)),
-                            seconds=round(time.perf_counter() - started, 3))
+                            results=papers[:k], more=papers[k:], seconds=round(time.perf_counter() - started, 3))
 
-    def nearest_papers(self, vector: Vector, k: int = 5, other: str = "query") -> SearchResult:
-        """Plain similarity search from a vector (a request or a pasted abstract already embedded); no topics."""
-        check_args("none", k)
-        return self._search(as_array(vector), [], "none", k, exclude=None, other=other, started=time.perf_counter())
+    def nearest_papers(self, vector: Vector, k: int = 5, other: str = "query", more: int = 0) -> SearchResult:
+        """Plain similarity search from a vector (a request or a pasted abstract already embedded); no topics.
+
+        more: how many further papers to keep after the k shown (SearchResult.more).
+        """
+        check_args("none", k + more)
+        result = self._search(as_array(vector), [], "none", k + more, exclude=None, other=other,
+                              started=time.perf_counter())
+        result.results, result.more = result.results[:k], result.results[k:]
+        return result
 
     def abstracts(self, ids: list[str]) -> dict[str, str]:
         """The abstracts of the given papers, by id (for the per-paper sentences)."""

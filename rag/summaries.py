@@ -5,10 +5,11 @@
     result.by_id    # {paper id: sentence}; papers whose sentence failed a check are missing
     result.dropped  # why sentences were dropped, for the trace
 
-The model sees the request, the topics the user excluded, and each paper's title, abstract and computed
-explanation line (background only). It answers with one JSON object keyed by paper number. Code checks every
-sentence and drops the ones that fail, so a bad reply means fewer sentences, never a broken answer. The computed
-explanation stays the ground truth; users see these sentences instead of topic labels.
+The model sees the request, the excluded topics, and each paper's title, abstract and computed explanation line.
+It answers with one JSON object keyed by paper number. Code checks every sentence and drops the ones that fail,
+so a bad reply means fewer sentences, never a broken answer.
+
+Users see these sentences; the computed explanation line stays in the details view.
 """
 
 import json
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 
 from rag.llm import LLM, LLMError
 from rag.search import Paper
-from rag.tools import Search
+from rag.tools import Search, final_search
 
 MAX_PAPERS = 5  # sentences are written for at most this many papers
 ABSTRACT_CHARS = 1500  # of each abstract shown to the model (about 375 tokens)
@@ -45,15 +46,9 @@ class Sentences:
 
 
 def shown_papers(searches: list[Search]) -> list[Paper]:
-    """The papers to write sentences for: the last search's first (where the agent ended up), then earlier
-    searches' papers; each paper once, at most MAX_PAPERS."""
-    seen, papers = set(), []
-    for search in reversed(searches):
-        for paper in search.result.results:
-            if paper.id not in seen:
-                seen.add(paper.id)
-                papers.append(paper)
-    return papers[:MAX_PAPERS]
+    """The papers to write sentences for: those of the search the answer shows, at most MAX_PAPERS."""
+    search = final_search(searches)
+    return search.result.results[:MAX_PAPERS] if search else []
 
 
 def excluded_topics(searches: list[Search]) -> list[str]:
@@ -80,6 +75,19 @@ def parse_json(text: str):
         return None
 
 
+def sentence_problem(sentence, excluded: list[str]) -> str | None:
+    """Why a sentence cannot be shown, or None if it passes."""
+    if not isinstance(sentence, str) or not sentence.strip():
+        return "empty"
+    sentence = " ".join(sentence.split())
+    if len(sentence) > MAX_SENTENCE:
+        return f"{len(sentence)} characters, at most {MAX_SENTENCE}"
+    named = [t for t in excluded if t.lower() in sentence.lower()]
+    if named:
+        return f"names an excluded topic ({', '.join(named)})"
+    return None
+
+
 def check_reply(text: str, numbered: dict[str, Paper], excluded: list[str]) -> tuple[dict[str, str], list[str]]:
     """The sentences that pass every check, by paper id, and why the others were dropped."""
     data = parse_json(text)
@@ -92,18 +100,11 @@ def check_reply(text: str, numbered: dict[str, Paper], excluded: list[str]) -> t
         if paper is None:
             dropped.append(f"{key}: not a shown paper")
             continue
-        if not isinstance(sentence, str) or not sentence.strip():
-            dropped.append(f"{key}: empty")
+        problem = sentence_problem(sentence, excluded)
+        if problem:
+            dropped.append(f"{key}: {problem}")
             continue
-        sentence = " ".join(sentence.split())
-        if len(sentence) > MAX_SENTENCE:
-            dropped.append(f"{key}: {len(sentence)} characters, at most {MAX_SENTENCE}")
-            continue
-        named = [t for t in excluded if t.lower() in sentence.lower()]
-        if named:
-            dropped.append(f"{key}: names an excluded topic ({', '.join(named)})")
-            continue
-        by_id[paper.id] = sentence
+        by_id[paper.id] = " ".join(sentence.split())
     answered = {str(k).strip().strip("[]") for k in data}
     dropped += [f"{key}: no sentence written" for key in numbered if key not in answered]
     return by_id, dropped
@@ -111,8 +112,10 @@ def check_reply(text: str, numbered: dict[str, Paper], excluded: list[str]) -> t
 
 def write_sentences(request: str, papers: list[Paper], abstracts: dict[str, str], excluded: list[str],
                     llm: LLM) -> Sentences:
-    """One model call for all papers. A failed or cut-off call gives no sentences: the answer then shows the papers
-    without them, as before this step existed."""
+    """One model call for all papers.
+
+    A failed or cut-off call gives no sentences: the answer then shows the papers without them.
+    """
     numbered = {str(n): p for n, p in enumerate(papers[:MAX_PAPERS], start=1)}
     messages = [{"role": "system", "content": PROMPT},
                 {"role": "user", "content": user_message(request, numbered, abstracts, excluded)}]

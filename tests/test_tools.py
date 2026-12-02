@@ -7,9 +7,9 @@ import pytest
 from rag.config import load_settings
 from rag.db import connect
 from rag.search import Searcher
-from rag.tools import (KEEP_EXCLUSION_HINT, LONG_REQUEST, LOOKUP, LOOKUP_FIRST_HINT, MAX_OUTPUT, NAMES, NO_TOPIC_HINT, PARAMETERS, REPEATED, SCHEMAS,
+from rag.tools import (POOL, KEEP_EXCLUSION_HINT, LONG_REQUEST, LOOKUP, LOOKUP_FIRST_HINT, MAX_OUTPUT, NAMES, NO_TOPIC_HINT, PARAMETERS, REPEATED, SCHEMAS,
                        SHOWN_NOTE, Tools, answer_list, check_arguments, cut, name_key,
-                       search_label)
+                       plain_label, search_label)
 
 
 @pytest.fixture(scope="module")
@@ -152,6 +152,45 @@ def test_any_topic_or(tools, seed):
     a, b = seed[1][:2]
     out = tools.run("search_any_topic_excluding", json.dumps({"topics": [a, b], "excluding": ["Meta Analysis"]}))
     assert all((carries(line, a) or carries(line, b)) and not carries(line, "Meta Analysis") for line in lines(out))
+
+
+PAIRS = ("SELECT a.t, b.t FROM papers, unnest(topics_strong || topics_soft) a(t), unnest(topics_strong || topics_soft) "
+         "b(t) WHERE a.t < b.t GROUP BY 1, 2 HAVING count(*) BETWEEN %s AND %s ORDER BY count(*), 1, 2 LIMIT 2")
+
+
+def test_loosening_all_to_any_keeps_the_all_papers_first(db, tools):
+    (a, b), (c, _) = db.execute(PAIRS, (2, 4)).fetchall()  # two topics that share 2 to 4 papers
+    tools.run("search_all_topics", json.dumps({"topics": [a, b]}))
+    strict = tools.searches[0]
+    out = tools.run("search_any_topic", json.dumps({"topics": [b, a]}))  # same topics, any order
+    loose = tools.searches[1]
+    n = len(strict.result.results)
+    assert loose.loosened_from is strict and 2 <= n <= 4 and len(loose.result.results) == 5
+    assert [p.id for p in loose.result.results[:n]] == [p.id for p in strict.result.results]
+    assert (f"; loosened from search 1: {strict.result.papers_kept} of them pass all of the topics; shown: those "
+            f"{n} first, then the top {5 - n} of the rest.") in out.splitlines()[0]
+    assert search_label(loose).endswith(f", {strict.result.papers_kept} on all of them")
+    assert plain_label(loose).endswith(f"matched, {strict.result.papers_kept} on all of them")
+    # the further papers kept for verify_and_describe follow the shown ones, the all-topics papers still first
+    kept = loose.result.results + loose.result.more
+    assert [p.id for p in kept[:n]] == [p.id for p in strict.result.results] and len(kept) == POOL
+    # other topics, or another tool, are not a loosening
+    tools.run("search_any_topic", json.dumps({"topics": [a, c]}))
+    tools.run("search_by_description", json.dumps({"description": "x"}))
+    assert tools.searches[2].loosened_from is None and tools.searches[3].loosened_from is None
+
+
+def test_loosening_with_no_paper_on_all_topics_says_0(db, tools):
+    rare = db.execute("SELECT t FROM papers, unnest(topics_strong || topics_soft) t GROUP BY t "
+                      "ORDER BY count(*), t LIMIT 1").fetchone()[0]
+    other = db.execute("SELECT t FROM papers, unnest(topics_strong || topics_soft) t WHERE NOT %(r)s = ANY("
+                       "topics_strong || topics_soft) GROUP BY t ORDER BY count(*) DESC, t LIMIT 1", {"r": rare}
+                       ).fetchone()[0]
+    tools.run("search_all_topics_excluding", json.dumps({"topics": [rare, other], "excluding": ["Meta Analysis"]}))
+    out = tools.run("search_any_topic_excluding", json.dumps({"topics": [rare, other], "excluding": ["Meta Analysis"]}))
+    assert tools.searches[0].result.papers_kept == 0 and tools.searches[1].loosened_from is tools.searches[0]
+    assert "0 of them pass all of the topics; shown: those 0 first, then the top 5 of the rest" in out
+    assert plain_label(tools.searches[1]).endswith(", 0 on all of them")
 
 
 def test_topic_results_are_boosted_and_in_score_order(tools, seed):

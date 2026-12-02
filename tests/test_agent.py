@@ -2,7 +2,7 @@
 
 import json
 
-from rag.agent import MAX_SEARCHES, error_problems, run_agent
+from rag.agent import MAX_SEARCHES, NO_SEARCH, error_problems, run_agent
 from rag.llm import Reply, ToolCall
 from rag.search import Paper, SearchResult
 from rag.tools import LOOKUP, LOOKUP_FIRST_HINT, Search
@@ -49,7 +49,7 @@ def answer(text="Here are the papers.") -> Reply:
 
 
 def test_first_message_carries_the_request_and_its_topics():
-    llm = FakeLLM(answer())
+    llm = FakeLLM(answer(), answer())
     result = run_agent("bone papers", llm, FakeTools())
     first = llm.requests[0]
     assert first[0]["role"] == "system" and first[1]["role"] == "user"
@@ -62,7 +62,7 @@ def test_a_long_request_is_shown_to_the_model_only_in_part():
     """A pasted abstract: the model sees its start and end (where the instruction is), not the whole text."""
     abstract = " ".join(f"w{i}" for i in range(200))
     request = f"Find similar papers, only on the same subject: {abstract} thanks"
-    llm = FakeLLM(answer())
+    llm = FakeLLM(answer(), answer())
     result = run_agent(request, llm, FakeTools())
     shown = llm.requests[0][1]["content"]
     assert shown.startswith("Request: Find similar papers, only on the same subject: w0")
@@ -72,9 +72,35 @@ def test_a_long_request_is_shown_to_the_model_only_in_part():
 
 
 def test_a_short_request_is_shown_whole():
-    llm = FakeLLM(answer())
+    llm = FakeLLM(answer(), answer())
     run_agent("papers on heart and lungs but not cancer", llm, FakeTools())
     assert llm.requests[0][1]["content"].startswith("Request: papers on heart and lungs but not cancer\n\n")
+
+
+def test_an_answer_before_any_search_is_sent_back_once_then_the_model_searches():
+    llm = FakeLLM(answer("I searched by meaning."), call(), answer("Here are the papers."))
+    tools = FakeTools("search_all_topics: 412 papers pass ...")
+    result = run_agent("vitamin D dosage", llm, tools)
+    assert llm.requests[1][-2:] == [{"role": "assistant", "content": "I searched by meaning."},
+                                    {"role": "user", "content": NO_SEARCH}]
+    assert [s.kind for s in result.steps] == ["detect", "llm", "send_back", "llm", "tool", "llm"]
+    assert result.model_text == "Here are the papers." and result.searches == 1
+
+
+def test_a_decline_is_the_answer_at_once():
+    decline = "I can't provide Medical Advice. You can ask: find studies on headache treatment."
+    llm = FakeLLM(answer(decline))
+    result = run_agent("what is the best treatment for my headache?", llm, FakeTools())
+    assert len(llm.requests) == 1 and result.model_text == decline and result.stopped is None
+    assert [s.kind for s in result.steps] == ["detect", "llm"]
+
+
+def test_a_decline_without_the_phrase_is_sent_back_once():
+    llm = FakeLLM(answer("I cannot help with personal health questions."), answer("I cannot help with that."))
+    result = run_agent("what is the best treatment for my headache?", llm, FakeTools())
+    assert llm.requests[1][-1] == {"role": "user", "content": NO_SEARCH}
+    assert result.model_text == "I cannot help with that." and [s.kind for s in result.steps] == [
+        "detect", "llm", "send_back", "llm"]
 
 
 def test_tool_call_then_answer():
@@ -204,37 +230,37 @@ def test_answer_lists_the_papers_of_every_search_labelled():
     llm = FakeLLM(call(args='{"topics": ["A", "B"], "excluding": ["C"]}', name="search_all_topics_excluding"),
                   call(args='{"topics": ["A", "B"], "excluding": ["C"]}', name="search_any_topic_excluding"),
                   answer("Only 1 paper has both A and B; the second search was loosened to either."),
-                  answer('{"1": "Studies A in adults.", "2": "Studies B.", "3": "Studies A and B."}'))
+                  answer('{"1": "Studies A in adults.", "2": "Studies B."}'))
     result = run_agent("A and B but not C", llm, tools)
-    # details: topic names and computed lines
+    # details: every search, topic names and computed lines
     details = result.details
     assert details.startswith("Only 1 paper has both A and B")
     assert "Search 1: search_all_topics_excluding (all of: A, B; none of: C): 1 paper matched\n1. Paper 1" in details
     assert "Search 2: search_any_topic_excluding (any of: A, B; none of: C): 40 papers matched\n1. Paper 2" in details
     assert "topic-level part of the match: shared T 3%" in details
-    # what users see: no topic names, no computed lines, the model's sentence under each paper
+    # what users see: the final search only, no topic names, no computed lines, the model's sentence under each paper
     text = result.text
-    assert "Search 1: papers on all of the subjects, with exclusions: 1 matched\n1. Paper 1" in text
+    assert "Search 1" not in text and "Paper 1\n" not in text
     assert "Search 2: papers on any of the subjects, with exclusions: 40 matched\n1. Paper 2" in text
+    assert text.endswith("Earlier searches are in the details.")
     assert "topic-level" not in text and "none of: C" not in text
-    # sentences are numbered from the last search: Paper 2, Paper 3, then Paper 1
     assert "1. Paper 2\n   https://pubmed.ncbi.nlm.nih.gov/2/\n   Studies A in adults." in text
-    assert "1. Paper 1\n   https://pubmed.ncbi.nlm.nih.gov/1/\n   Studies A and B." in text
-    assert result.sentences["relish:3"] == "Studies B." and [s.kind for s in result.steps][-1] == "summary"
+    assert result.sentences == {"relish:2": "Studies A in adults.", "relish:3": "Studies B."}
+    assert result.dropped_sentences == [] and [s.kind for s in result.steps][-1] == "summary"
 
 
 def test_no_sentences_without_papers_or_when_switched_off():
-    llm = FakeLLM(answer())
+    llm = FakeLLM(answer(), answer())
     run_agent("x", llm, FakeTools())
-    assert len(llm.requests) == 1  # no papers: no summary call
+    assert len(llm.requests) == 2  # the answer and its repeat after the no-search check; no papers: no summary call
 
     tools = FakeTools("r1")
     tools.searches.append(Search("search_by_description", {"description": "d"},
                                  SearchResult(mode_used="none", papers_kept=10, fallback=False, wanted_topics=[],
                                               note="", results=[paper(7)])))
-    llm = FakeLLM(answer())
+    llm = FakeLLM(answer(), answer())
     result = run_agent("x", llm, tools, summarize=False)
-    assert len(llm.requests) == 1 and result.sentences == {}
+    assert len(llm.requests) == 2 and result.sentences == {}
     assert "1. Paper 7\n   https://pubmed.ncbi.nlm.nih.gov/7/" in result.text
 
 

@@ -1,7 +1,7 @@
 """Settings read from the .env file in the project folder."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -48,8 +48,10 @@ class LLMSettings:
 
 
 def llm_settings() -> LLMSettings:
-    """The chat model for the agent (LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_TIMEOUT, LLM_LOG,
-    LLM_REASONING_EFFORT)."""
+    """The chat model for the agent.
+
+    Read from LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_TIMEOUT, LLM_LOG and LLM_REASONING_EFFORT.
+    """
     load_dotenv(PROJECT_DIR / ".env")
     missing = [n for n in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY") if not os.environ.get(n, "").strip()]
     if missing:
@@ -62,3 +64,28 @@ def llm_settings() -> LLMSettings:
         log_path=os.environ.get("LLM_LOG", "").strip(),
         reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "").strip(),
     )
+
+
+def verify_settings() -> LLMSettings:
+    """The model for the langgraph agent's verify-and-describe step, at the same API with the same key.
+
+    Read from VERIFY_MODEL and VERIFY_REASONING_EFFORT. An empty VERIFY_MODEL means the agent's model and reasoning
+    effort.
+    """
+    settings = llm_settings()
+    model = os.environ.get("VERIFY_MODEL", "").strip()
+    if not model:
+        return settings
+    return replace(settings, model=model, reasoning_effort=os.environ.get("VERIFY_REASONING_EFFORT", "").strip())
+
+
+AGENTS = ("manual", "langgraph")
+
+
+def agent_choice() -> str:
+    """Which agent runs requests (AGENT): "manual", the hand-written loop (the default), or "langgraph"."""
+    load_dotenv(PROJECT_DIR / ".env")
+    choice = os.environ.get("AGENT", "").strip().lower() or "manual"
+    if choice not in AGENTS:
+        raise RuntimeError(f"AGENT must be one of {', '.join(AGENTS)}, not {choice!r} (in {PROJECT_DIR / '.env'})")
+    return choice

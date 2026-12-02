@@ -2,21 +2,24 @@
 
     answer = run_agent(request, llm, tools)    # answer.text, answer.steps, answer.stopped
 
-Flow: the fixed first step embeds the request and lists its strongest topics; then the model picks tools until
-it answers. Guardrails in the loop: at most MAX_SEARCHES searches (find_topics lookups are not searches), at most
-MAX_STEPS model calls, and "fix once, then stop": a tool error goes back to the model; if the next error repeats a
-problem of the one before (the same topic name, the same bad argument), the request ends. A new problem gets its own
-chance to be fixed.
+A fixed first step embeds the request and lists its strongest topics; then the model calls tools until it answers.
+
+Guardrails:
+    searches       at most MAX_SEARCHES (find_topics lookups do not count)
+    model calls    at most MAX_STEPS
+    tool errors    go back to the model; if the next error repeats a problem of the one before, the request ends
+                   ("fix once, then stop"); a new problem gets its own chance
 """
 
 import re
 import time
 from dataclasses import asdict, dataclass, field
 
+from rag.verify_and_describe import Verification, details_lines, result_lines
 from rag.llm import LLM
 from rag.summaries import excluded_topics, shown_papers, write_sentences
-from rag.tools import (KEEP_EXCLUSION_HINT, LONG_REQUEST, LOOKUP, LOOKUP_FIRST_HINT, REPEATED, SCHEMAS, Tools, answer_list, plain_label, plain_list,
-                       search_label)
+from rag.tools import (KEEP_EXCLUSION_HINT, LONG_REQUEST, LOOKUP, LOOKUP_FIRST_HINT, REPEATED, SCHEMAS, Tools, answer_list, final_search,
+                       plain_label, plain_list, search_label)
 
 HEAD_WORDS, TAIL_WORDS = 40, 15  # what the model sees of a long request: its start and its end
 MAX_STEPS = 8  # model calls per request
@@ -30,8 +33,8 @@ You are a medical paper search assistant. You find papers in the database that m
 ## Context
 The database holds about 10,000 biomedical paper abstracts. Every abstract is labelled with a set of topics, each strong (the topic is very present in the abstract) or soft (less present).
 You can search by meaning (semantic search) and by topics, both strong and soft.
-The input contains the user's request and the topics detected in it, strongest first, one per line: the topic name, then a description of what the topic is about. These are the topic names you can use for search. Use the description to judge what a topic is about.
-find_topics ranks topic names by similarity in the embedding model. Similar does not mean the same: a name can rank close to a subject and still be about a different or opposite subject, for example "Lung Health in Non-Smokers" ranks close to "smoking".
+The input holds the user's request and the topics detected in it, strongest first. Each line has a topic name, then a description of what the topic is about: read the description to judge whether the topic matches the request.
+If no detected topic matches a part of the request, call find_topics to look up more topic names. It returns names close in meaning, but a close name can be about a different or opposite subject, so read its description before using it.
 
 ## Tool Guidance
 - You have a set of tools for different kinds of search. Each tool's description says when to use it.
@@ -39,13 +42,15 @@ find_topics ranks topic names by similarity in the embedding model. Similar does
 - If a tool answers with "error:", fix every problem it names in the next call. If the same problem comes back, stop and say what went wrong.
 
 ## Response Framework
-1. Decide: search or decline. Never answer the question yourself. Decline only personal medical advice, for the user or others: call no tool, not even find_topics; say that you cannot give medical advice, and offer a request they can send, for example: ask "find studies on <what they asked about>". Search for everything else, including studies on medicines or doses.
-2. Split the request into its parts. For example, "papers on migraine and anxiety but not caffeine" has three parts: include abstracts with migraine and anxiety, but exclude abstracts with caffeine.
-3. Topic names are fixed. Match each part of the request to a detected topic that means it, using its name exactly. Do not use a topic that means something not included in the request. If no detected topic matches a part, call find_topics with that part rewritten as a short phrase with a few words that say what it is (for example "BRCA1 gene, DNA repair, breast cancer", not "BRCA1"). For a part to search for, use a topic it returns only if it means that part. In excluding, list every topic that is about the excluded subject, wholly or in part. A topic that covers only a small part of the excluded subject should still be excluded: every excluded topic removes papers the user does not want. Do not list a topic that is about a different subject, even if find_topics ranks it close. If the listed topics do not cover the whole excluded subject, state in the note that the exclusion is partial. If no topic fits, search without that part and say so. Exclude only what the user excluded.
-4. Choose the tool whose description fits how the parts are joined.
-5. Search with every part of the request. Do not leave a part out.
-6. If the search finds too few papers, you may loosen it (any instead of all, or search by meaning). Fewer papers than asked for can also be the right answer. Every search after a search with an exclusion must also exclude.
-7. Answer.
+1. Decide whether the request asks for papers or for personal medical advice: a question about what a particular person, the user or someone else, should do for their health.
+2. If it asks for personal medical advice, do not search and do not call find_topics: call no tool at all. Say that you cannot give medical advice, and offer a request they can send, for example: ask "find studies on <what they asked about>".
+3. Otherwise search, also for studies on medicines or doses. Never answer the question yourself.
+4. Split the request into its parts. For example, "papers on migraine and anxiety but not caffeine" has three parts: include abstracts with migraine and anxiety, but exclude abstracts with caffeine.
+5. Topic names are fixed. Match each part of the request to a detected topic that means it, using its name exactly. Do not use a topic that means something not included in the request. If no detected topic matches a part, call find_topics with that part rewritten as a short phrase with a few words that say what it is (for example "BRCA1 gene, DNA repair, breast cancer", not "BRCA1"). For a part to search for, use a topic it returns only if it means that part. In excluding, list every topic that is about the excluded subject, wholly or in part. A topic that covers only a small part of the excluded subject should still be excluded: every excluded topic removes papers the user does not want. Do not list a topic that is about a different subject, even if find_topics ranks it close. If the listed topics do not cover the whole excluded subject, state in the note that the exclusion is partial. If no topic fits, search without that part and say so. Exclude only what the user excluded.
+6. Choose the tool whose description fits how the parts are joined.
+7. Search with every part of the request. Do not leave a part out.
+8. If the search finds too few papers, you may loosen it (any instead of all, or search by meaning). Fewer papers than asked for can also be the right answer. Every search after a search with an exclusion must also exclude.
+9. Answer.
 
 ## Output
 Write a short note about the search, one to three sentences in the user's words: what you searched for, any part of the request no topic covered, anything that could not be excluded, and any condition you loosened with how many papers met the original one. The papers, each with a one-sentence summary, are added below your note automatically.
@@ -55,10 +60,22 @@ State that a subject was excluded only if a search listed topics for it in exclu
 # shown once by each front end, not appended to every answer
 DISCLAIMER = "This is a research tool, not medical advice."
 
+# sent once when the model answers before any search worked and the answer is not a decline
+NO_SEARCH = ("You have not run a search, so no papers will be shown. Run a search now, unless the request asks for "
+             "personal medical advice: then decline it as your instructions say.")
+NO_SEARCH_STEP = "answered without a search and without declining: asked once to search"
+DECLINE = "medical advice"  # the decline rule of the system prompt makes the model say this phrase
+
+
+def needs_search(text: str | None, searches: int) -> bool:
+    """An answer given before any search worked that does not decline medical advice."""
+    return searches == 0 and DECLINE not in (text or "").lower()
+
 
 @dataclass
 class Step:
-    kind: str  # "detect", "llm", "tool" or "summary" (the per-paper sentences)
+    kind: str  # "detect", "llm", "tool", "send_back" (answered without a search), "summary" (the per-paper
+    # sentences) or "verify_and_describe"
     seconds: float
     tool: str | None = None
     arguments: str | None = None
@@ -72,8 +89,8 @@ class Step:
 @dataclass
 class Answer:
     request: str
-    text: str  # what the user sees: the model's sentences, then every search in plain words, its papers and sentences
-    details: str  # the same with topic names and the computed explanation lines (--details, the trace)
+    text: str  # what the user sees: the model's sentences, then the final search in plain words, its papers and sentences
+    details: str  # every search, with topic names and the computed explanation lines (--details, the trace)
     model_text: str  # the model's own sentences, or the reason the request stopped
     stopped: str | None  # None: the model answered; else "repeated error" or "step limit"
     searches: int
@@ -81,6 +98,7 @@ class Answer:
     seconds: float = 0.0
     sentences: dict[str, str] = field(default_factory=dict)  # paper id -> the model's sentence (passed the checks)
     dropped_sentences: list[str] = field(default_factory=list)  # why the others were dropped
+    skipped: dict[str, str] = field(default_factory=dict)  # paper id -> the excluded subject it was left out for
 
     @property
     def tokens(self) -> tuple[int, int]:
@@ -91,10 +109,12 @@ class Answer:
 
 
 def shown_request(request: str) -> str:
-    """The request as the model sees it. A long one (a pasted abstract) keeps only its start and end, where the
-    user's instruction is: the full text was already embedded in the first step and the searches use it. The
-    model never needs the full text, and shortening it saves tokens in every call and keeps the model from copying
-    it into a tool call."""
+    """The request as the model sees it.
+
+    A long request (a pasted abstract) keeps only its start and end, where the user's instruction is. The full
+    text was already embedded in the first step and the searches use it, so the model never needs it, and
+    shortening it saves tokens in every call.
+    """
     words = request.split()
     if len(words) <= LONG_REQUEST:
         return request
@@ -104,9 +124,15 @@ def shown_request(request: str) -> str:
 
 
 def error_problems(output: str) -> set[str]:
-    """The separate problems in a tool error, without the argument they were in, to tell an error that repeats a
-    problem from a new one: "error: missing argument 'topics'; in excluding: ... 'Spine'" -> two problems.
-    Hint lines are the same in every error of their kind, so they are not problems."""
+    """Split a tool error into its separate problems, to tell a repeated problem from a new one.
+
+        error: missing argument 'topics'
+        in excluding: unknown topic 'Xyz'
+    gives two problems: "missing argument 'topics'" and "unknown topic 'xyz'".
+
+    Problems are split at line breaks and semicolons, lower-cased, and kept without their "in <argument>:" part.
+    Hint lines are left out: every error of their kind carries the same hint.
+    """
     text = output.removeprefix("error:")
     for hint in (LOOKUP_FIRST_HINT, KEEP_EXCLUSION_HINT):
         text = text.replace(hint, "")
@@ -117,46 +143,77 @@ def error_problems(output: str) -> set[str]:
     return problems
 
 
+def finish(request: str, model_text: str, stopped: str | None, steps: list[Step], searches: int, tools: Tools,
+           llm: LLM, summarize: bool, started: float, verification: Verification | None = None) -> Answer:
+    """Build the answer of a finished request: the model's note, then the final search with its papers.
+
+    The details view lists every search. The sentence under each paper comes from verification when given;
+    otherwise, with summarize, one more model call writes them and its step is added to steps.
+    """
+    # the papers come from the searches themselves, never from the model's text: the format cannot break,
+    # explanation lines cannot be dropped, and no paper or link can be invented
+    sentences, dropped = {}, []
+    papers = shown_papers(tools.searches)
+    if verification is not None:
+        sentences = verification.sentences
+        dropped = [problem for call in verification.calls for problem in call.problems]
+    elif summarize and papers:
+        written = write_sentences(shown_request(request), papers, tools.abstracts([p.id for p in papers]),
+                                  excluded_topics(tools.searches), llm)
+        sentences, dropped = written.by_id, written.dropped
+        steps.append(Step(kind="summary", seconds=written.seconds, cut_off=written.cut_off,
+                          output=f"{len(sentences)} of {len(papers)} sentences kept"
+                                 + (f"; dropped: {'; '.join(dropped)}" if dropped else ""),
+                          prompt_tokens=written.prompt_tokens, completion_tokens=written.completion_tokens))
+    plain, details = [model_text.strip()], [model_text.strip()]
+    skipped_by_search = verification.skipped if verification else {}
+    final = final_search(tools.searches)
+    for n, search in enumerate(tools.searches, start=1):
+        detail_lines = [f"Search {n}: {search_label(search)}", answer_list(search)]
+        if search is final:
+            plain_lines = [f"Search {n}: {plain_label(search)}", plain_list(search, sentences)]
+            if verification:
+                skipped = skipped_by_search.get(n - 1, [])
+                plain_lines += result_lines(verification, skipped, search.result.results)
+                detail_lines += details_lines(verification, skipped, search.result.results)
+            plain.append("\n".join(plain_lines))
+        details.append("\n".join(detail_lines))
+    if len(tools.searches) > 1:
+        plain.append("Earlier searches are in the details.")
+    return Answer(request=request, text="\n\n".join(p for p in plain if p),
+                  details="\n\n".join(p for p in details if p), model_text=model_text, stopped=stopped,
+                  searches=searches, steps=steps, seconds=round(time.perf_counter() - started, 2),
+                  sentences=sentences, dropped_sentences=dropped,
+                  skipped={p.id: s for found in skipped_by_search.values() for p, s in found})
+
+
 def run_agent(request: str, llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: bool = True) -> Answer:
     """summarize: write one sentence per shown paper after the searches; one more model call."""
     started = time.perf_counter()
     steps: list[Step] = []
+    searches = 0
 
     def done(model_text: str, stopped: str | None) -> Answer:
-        # the papers come from the searches themselves, never from the model's text: the format cannot break,
-        # explanation lines cannot be dropped, and no paper or link can be invented
-        sentences, dropped = {}, []
-        papers = shown_papers(tools.searches)
-        if summarize and papers:
-            written = write_sentences(shown_request(request), papers, tools.abstracts([p.id for p in papers]),
-                                      excluded_topics(tools.searches), llm)
-            sentences, dropped = written.by_id, written.dropped
-            steps.append(Step(kind="summary", seconds=written.seconds, cut_off=written.cut_off,
-                              output=f"{len(sentences)} of {len(papers)} sentences kept"
-                                     + (f"; dropped: {'; '.join(dropped)}" if dropped else ""),
-                              prompt_tokens=written.prompt_tokens, completion_tokens=written.completion_tokens))
-        plain, details = [model_text.strip()], [model_text.strip()]
-        for n, search in enumerate(tools.searches, start=1):
-            plain.append(f"Search {n}: {plain_label(search)}\n{plain_list(search, sentences)}")
-            details.append(f"Search {n}: {search_label(search)}\n{answer_list(search)}")
-        return Answer(request=request, text="\n\n".join(p for p in plain if p),
-                      details="\n\n".join(p for p in details if p), model_text=model_text, stopped=stopped,
-                      searches=searches, steps=steps, seconds=round(time.perf_counter() - started, 2),
-                      sentences=sentences, dropped_sentences=dropped)
+        return finish(request, model_text, stopped, steps, searches, tools, llm, summarize, started)
 
     t0 = time.perf_counter()
     detected = tools.start(request)
     steps.append(Step(kind="detect", seconds=round(time.perf_counter() - t0, 2), output=detected))
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": f"Request: {shown_request(request)}\n\n{detected}"}]
-    searches = 0
     last_problems: set[str] = set()  # the problems of the previous tool error; empty after a call that worked
 
-    for _ in range(max_steps):
+    asked_to_search = False
+    for model_calls in range(1, max_steps + 1):
         reply = llm.chat(messages, SCHEMAS)
         steps.append(Step(kind="llm", seconds=reply.seconds, output=reply.text, cut_off=reply.cut_off,
                           prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens))
         if not reply.tool_calls:
+            if needs_search(reply.text, searches) and not asked_to_search and model_calls < max_steps:
+                asked_to_search = True
+                messages += [{"role": "assistant", "content": reply.text or ""}, {"role": "user", "content": NO_SEARCH}]
+                steps.append(Step(kind="send_back", seconds=0.0, output=NO_SEARCH_STEP))
+                continue
             return done(reply.text or "", None)
 
         # some chat templates drop tool calls from an assistant message that also has text, so the text of a

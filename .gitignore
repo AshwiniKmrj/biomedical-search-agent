@@ -9,11 +9,3 @@ __pycache__/
 *.dump
 models/
 eval/
-tests/test_eval_files.py
-scripts/tryout.py
-scripts/vague_test.py
-scripts/abstracts_tryout.py
-scripts/threshold_check.py
-scripts/topic_spread.py
-scripts/retrieval_check.py
-scripts/local_helpers.py
