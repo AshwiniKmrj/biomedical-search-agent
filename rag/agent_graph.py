@@ -162,7 +162,8 @@ def drop_question(tool: str, args: dict) -> str:
     these = f"{joined} these topics: " if len(args["topics"]) > 1 else "the topic "
     without = f", leaving out {bold(args['excluding'])}" if args.get("excluding") else ""
     return (f"No paper is labelled with {these}{bold(args['topics'])}{without}.\n\n"
-            "Topics are broad labels from the database, picked as the closest match to your request. What next?")
+            "Topics are broad labels from the database, picked as the closest match to your request. "
+            "How would you like to continue?")
 
 
 def verify_step(call: Call, subjects: list[str]) -> Step:

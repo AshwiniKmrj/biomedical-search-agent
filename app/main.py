@@ -6,33 +6,77 @@ The page always uses the LangGraph agent, because the pauses exist only there. E
 GraphRun, so a paused request resumes with its own searches. Every answer's trace is saved in data/traces/.
 """
 
+import logging
+from collections.abc import Callable, Iterator
+
 import gradio as gr
 
 from app.answer import answer_text
-from app.details import search_details
+from app.details import TITLE, search_details
 from app.examples import EXAMPLES
+from app.progress import Progress
 from rag.agent import DISCLAIMER, Answer
-from rag.agent_graph import GraphRun, Pause
+from rag.agent_graph import YES, GraphRun, Pause
 from rag.ask import save
 from rag.config import verify_settings
 from rag.llm import LLM, LLMError
 from rag.search import Searcher
 from rag.tools import K, Tools, final_search
 
-INTRO = "# Biomedical paper search\n### Ask in plain words. An AI agent finds the papers and sums up each abstract in a sentence."
+INTRO = """# Biomedical paper search
+### Describe a research topic or paste an abstract.
+The AI searches a collection of biomedical papers, identifies relevant studies and summarizes each abstract in one \
+sentence, so you can quickly see which papers are worth reading."""
+PLACEHOLDER = ("e.g. papers on sleep and memory, but not in children. "
+               "Or paste an abstract to find similar papers.")
+SCOPE = ("**Scope and limitations:** This tool searches a collection of approximately 10,000 biomedical papers, not "
+         "the entire PubMed database. Results may therefore be incomplete.")
 FEATURES = [
-    ("Shows its work", "See how each paper matched your request."),
-    ("Asks you", "No match? It offers ways to change the search instead of guessing."),
-    ("Leaves out what you don't want", "Add \"but not about diet\", and those papers are filtered out."),
-    ("Two ways to search", "By specific topics, or by overall similarity to your request."),
+    ("Two ways to search", "Describe a topic to find papers about it, or paste an abstract to find similar papers. "
+                           "With either, you can add topics you want and topics you don't want."),
+    ("Leaves out what you don't want", "Add \"but not about diet\", and the AI also reads the abstracts to filter out "
+                                       "papers about it."),
+    ("Refines the search with you", "If no paper matches all your conditions, the agent asks you a question and offers "
+                                    "options to refine the search."),
+    ("Transparent results", "See which searches were run and which topics each paper has in common with your "
+                            "request."),
 ]
-LIMITS = ("This app searches a small sample of about 10,000 papers, not all of PubMed, so some subjects have few or no "
-          "matches.")
+CAN_BE_WRONG = "Topics and AI-written text can be wrong."
+UNAVAILABLE = "The language model is currently unavailable. Please try again in a minute."
+CSS = """
+#request textarea { font-size: 1.15rem; min-height: 4.2rem; }
+@media (max-width: 600px) { #request textarea { min-height: 8rem; } }
+#scope, #pause { padding: 12px 16px; border-left: 4px solid var(--tint); border-radius: 6px;
+                 background: color-mix(in srgb, var(--tint) 9%, transparent); }
+#scope { --tint: #3b82f6; }
+#pause { --tint: var(--primary-500); }
+#disclaimer { text-align: center; opacity: 0.75; }
+"""
 HIDDEN = "hidden"  # in the page, but not visible
 # JavaScript: an inert element takes no clicks and no typing
-SET_LOCK = ("() => document.querySelectorAll('#controls, #more').forEach("
-            "c => {{ c.inert = {inert}; c.style.opacity = {opacity}; }})")
-LOCK, UNLOCK = SET_LOCK.format(inert="true", opacity=0.5), SET_LOCK.format(inert="false", opacity=1)
+SET_LOCK = ("() => {{ document.querySelectorAll('#controls, #pause, #more').forEach("
+            "c => {{ c.inert = {inert}; c.style.opacity = {opacity}; }}); {then} }}")
+HIDE_FEATURES = "document.querySelector('#features').style.display = 'none';"
+LOCK, UNLOCK = SET_LOCK.format(inert="true", opacity=0.5, then=""), SET_LOCK.format(inert="false", opacity=1, then="")
+# the feature cards make room for the results when a search starts; an empty request starts none
+LOCK_EXAMPLE = SET_LOCK.format(inert="true", opacity=0.5, then=HIDE_FEATURES)
+LOCK_SEARCH = SET_LOCK.format(inert="true", opacity=0.5, then=(
+    "if (document.querySelector('#request textarea').value.trim()) " + HIDE_FEATURES))
+
+
+def pause_texts(pause: Pause) -> tuple[str, str]:
+    """The question with its heading (Markdown), and the label of the box for a typed answer."""
+    if YES in pause.options:  # the agent declined the request and offers a search
+        heading, label = "Search for studies instead?", "Or describe what to search for"
+    else:
+        heading, label = "Refine your search", "Or describe the change in your own words"
+    return f"### {heading}\n\n{pause.question}", label
+
+
+def unavailable(exc: LLMError) -> str:
+    """The message for the user; the technical error goes to the log."""
+    logging.getLogger(__name__).error("The request could not be completed: %s", exc)
+    return UNAVAILABLE
 
 
 def build_page(llm: LLM, verify_llm: LLM, searcher: Searcher) -> gr.Blocks:
@@ -42,43 +86,50 @@ def build_page(llm: LLM, verify_llm: LLM, searcher: Searcher) -> gr.Blocks:
         was_paused: whether the pause section is visible before this step.
         """
         if isinstance(result, Pause):
-            return (run, gr.update(visible=True), result.question, gr.update(choices=result.options, value=None), "",
-                    "", "", gr.update(visible=HIDDEN))
+            text, label = pause_texts(result)
+            return (run, gr.update(visible=True), text, gr.update(choices=result.options, value=None),
+                    gr.update(label=label, value=""), "", gr.update(visible=HIDDEN), "", gr.update(visible=HIDDEN))
         if isinstance(result, Answer):
             save(result, "app", {"agent": "langgraph"})
             final = final_search(run.tools.searches)
             abstracts = run.tools.abstracts([p.id for p in final.result.results]) if final else {}
             text = answer_text(result, run.tools.searches, run.verification, abstracts)
-            details = search_details(run.tools.searches, run.verification)
+            details = search_details(run.tools.searches, run.verification) if run.tools.searches else ""
         else:
             text, details = result, ""
         left = min(K, run.papers_left)
         more = gr.update(visible=True if left else HIDDEN, value=f"Show {left} more")
         # hide the section only when it is visible
         pause_section = gr.update(visible=False) if was_paused else gr.update()
-        return run, pause_section, "", gr.update(choices=[], value=None), "", text, details, more
+        found = gr.update(visible=True if details else HIDDEN)
+        return run, pause_section, "", gr.update(choices=[], value=None), "", text, found, details, more
 
-    def search(request: str, old_run: GraphRun | None) -> tuple:
+    def followed(run: GraphRun, work: Callable[[], Answer | Pause], was_paused: bool) -> Iterator[tuple]:
+        """The page while the graph works (the steps in place of the answer), then the page with the result."""
+        progress = Progress(run)
+        try:
+            for text in progress.follow(work):
+                yield (*[gr.skip()] * 5, text, gr.update(visible=HIDDEN), gr.skip(), gr.update(visible=HIDDEN))
+            result = progress.result
+        except LLMError as exc:
+            result = unavailable(exc)
+        yield shown(run, result, was_paused)
+
+    def search(request: str, old_run: GraphRun | None) -> Iterator[tuple]:
         if not request.strip():
             raise gr.Error("Write a request first.")
         was_paused = old_run is not None and old_run.paused_at is not None
         run = GraphRun(llm, Tools(searcher), verify_llm=verify_llm)  # a new request: its own Tools and graph
-        try:
-            return shown(run, run.start(request), was_paused)
-        except LLMError as exc:
-            return shown(run, f"The request could not be completed: {exc}", was_paused)
+        yield from followed(run, lambda: run.start(request), was_paused)
 
-    def resume(choice: str | None, run: GraphRun | None) -> tuple:
+    def resume(choice: str | None, run: GraphRun | None) -> Iterator[tuple]:
         """choice: the option clicked, or the typed text."""
         choice = (choice or "").strip()
         if run is None or run.paused_at is None:
             raise gr.Error("There is no question to answer. Start a new search.")
         if not choice:
             raise gr.Error("Choose an option, or type what you want.")
-        try:
-            return shown(run, run.resume(choice), True)
-        except LLMError as exc:
-            return shown(run, f"The request could not be completed: {exc}", True)
+        yield from followed(run, lambda: run.resume(choice), True)
 
     def show_more(run: GraphRun | None) -> tuple:
         if run is None or not run.papers_left:
@@ -87,38 +138,45 @@ def build_page(llm: LLM, verify_llm: LLM, searcher: Searcher) -> gr.Blocks:
 
     with gr.Blocks(title="Biomedical paper search") as page:
         gr.Markdown(INTRO)
-        with gr.Row(equal_height=True):
+        run = gr.State(None)
+        with gr.Column(elem_id="controls"):
+            # one line to start with: Enter searches, Shift+Enter adds a line
+            request = gr.Textbox(label="What would you like to find?", lines=1, max_lines=8, placeholder=PLACEHOLDER,
+                                 autofocus=True, elem_id="request")
+            search_button = gr.Button("Search", variant="primary")
+            examples = gr.Examples([[r] for _, r in EXAMPLES], inputs=request, label="Try an example",
+                                   example_labels=[label for label, _ in EXAMPLES])
+        gr.Markdown(SCOPE, elem_id="scope")
+        with gr.Row(equal_height=True, elem_id="features"):
             for title, text in FEATURES:
                 with gr.Column(min_width=200):
                     gr.Markdown(f"**{title}**\n\n{text}", container=True)
-        gr.Markdown(f"*{LIMITS} {DISCLAIMER}*")
-        run = gr.State(None)
-        with gr.Column(elem_id="controls"):
-            request = gr.Textbox(label="Request", lines=3, placeholder="papers on ..., or paste an abstract")
-            search_button = gr.Button("Search", variant="primary")
-            examples = gr.Examples([[r] for _, r in EXAMPLES], inputs=request,
-                                   example_labels=[label for label, _ in EXAMPLES])
-            with gr.Column(visible=False) as pause:
-                question = gr.Markdown()
-                options = gr.Radio(label="Options", choices=[])
-                typed = gr.Textbox(label="Or type what you want")
-                continue_button = gr.Button("Continue", variant="primary")
+        with gr.Column(visible=False, elem_id="pause") as pause:
+            question = gr.Markdown()
+            options = gr.Radio(label="Pick an option (takes effect right away)", choices=[])
+            typed = gr.Textbox(label="Or describe the change in your own words")
+            continue_button = gr.Button("Continue search", variant="primary")
         answer = gr.Markdown(min_height=120)  # the height leaves room for the waiting sign
         more_button = gr.Button("Show more", visible=HIDDEN, elem_id="more")
-        with gr.Accordion("Details", open=False):
+        with gr.Accordion(TITLE, open=False, visible=HIDDEN) as found:
             details = gr.Markdown()
+        gr.Markdown(f"{DISCLAIMER} {CAN_BE_WRONG}", elem_id="disclaimer")
 
-        outputs = [run, pause, question, options, typed, answer, details, more_button]
+        outputs = [run, pause, question, options, typed, answer, found, details, more_button]
         # one request at a time across all events: the database connection and the models are shared
         settings = {"concurrency_limit": 1, "concurrency_id": "agent", "show_progress_on": answer}
         # the controls are locked from the click until the result or an error is shown
-        for clicked in (search_button.click, examples.dataset.click, options.input, continue_button.click, more_button.click):
-            clicked(None, js=LOCK)
+        for started, lock in ((search_button.click, LOCK_SEARCH), (request.submit, LOCK_SEARCH),
+                              (examples.dataset.click, LOCK_EXAMPLE), (options.input, LOCK),
+                              (continue_button.click, LOCK), (typed.submit, LOCK), (more_button.click, LOCK)):
+            started(None, js=lock)
         loading = more_button.click(lambda: "Loading ...", None, more_button, queue=False)
         for event in (search_button.click(search, [request, run], outputs, **settings),
+                      request.submit(search, [request, run], outputs, **settings),
                       examples.load_input_event.then(search, [request, run], outputs, **settings),
                       options.input(resume, [options, run], outputs, **settings),
                       continue_button.click(resume, [typed, run], outputs, **settings),
+                      typed.submit(resume, [typed, run], outputs, **settings),
                       loading.then(show_more, run, outputs, **(settings | {"show_progress_on": more_button}))):
             event.success(None, js=UNLOCK)
             event.failure(None, js=UNLOCK)
@@ -126,7 +184,7 @@ def build_page(llm: LLM, verify_llm: LLM, searcher: Searcher) -> gr.Blocks:
 
 
 def main() -> None:
-    build_page(LLM.load(), LLM(verify_settings()), Searcher.load()).launch()
+    build_page(LLM.load(), LLM(verify_settings()), Searcher.load()).launch(css=CSS)
 
 
 if __name__ == "__main__":

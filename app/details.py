@@ -1,4 +1,5 @@
-"""The Details section of the search page, as Markdown: every search of a request and why each paper is in it.
+"""The section "Why these papers?" of the search page, as Markdown: every search of a request
+and why each paper is in it.
 
     text = search_details(run.tools.searches, run.verification)
 """
@@ -9,9 +10,12 @@ from rag.search import Paper
 from rag.tools import Search, name_key
 from rag.verify_and_describe import Verification
 
-PERCENTAGES = ("*There are about 300 topics, and each can contribute to the similarity, some more than others. The "
-               "percentage is the share of one topic among all topics: 50% means half of the topic match came from that "
-               "topic alone.*")
+TITLE = "Why these papers?"
+MIN_SHARE = 0.10  # a topic in common with a smaller share is not shown, unless it is the strongest
+PERCENTAGES = ("*Topics are one reason a paper matched your search, but other factors also contribute. There are "
+               "about 300 topics, and each can contribute to the similarity, some more than others. The percentage "
+               "is the share of one topic among all topics: 50% means half of the topic match came from that topic "
+               "alone.*")
 
 
 def plain(text: str) -> str:
@@ -48,15 +52,25 @@ def heading(search: Search) -> str:
     return f"{what} · {found}"
 
 
+def carried(paper: Paper, wanted: list[str]) -> list[str]:
+    """The searched topics the paper is labelled with."""
+    labels = {name_key(t) for t in paper.topics_strong + paper.topics_soft}
+    return [t for t in wanted if name_key(t) in labels]
+
+
+def strongest(paper: Paper) -> list[tuple[str, float]]:
+    """The topics in common with their shares, strongest first, without the small ones."""
+    return [(t, share) for t, share in paper.shared if share >= MIN_SHARE] or paper.shared[:1]
+
+
 def table(search: Search) -> str:
     """The papers of a search. The searched topics get a column only when the search had topics."""
     wanted = search.arguments.get("topics", [])
-    head = ["Paper"] + (["Topics you searched for"] if wanted else []) + ["Strongest shared topics"]
+    head = ["Paper"] + (["Topics you searched for"] if wanted else []) + ["Strongest topics in common"]
     rows = [head, ["---"] * len(head)]
     for paper in search.result.results:
-        labels = {name_key(t) for t in paper.topics_strong + paper.topics_soft}
-        carried = [", ".join(plain(t) for t in wanted if name_key(t) in labels)] if wanted else []
-        rows.append([linked(paper), *carried, ", ".join(f"{plain(t)} {share:.0%}" for t, share in paper.shared)])
+        searched = [", ".join(plain(t) for t in carried(paper, wanted))] if wanted else []
+        rows.append([linked(paper), *searched, ", ".join(f"{plain(t)} {share:.0%}" for t, share in strongest(paper))])
     return "\n".join("| " + " | ".join(row) + " |" for row in rows)
 
 
