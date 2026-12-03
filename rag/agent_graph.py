@@ -19,7 +19,7 @@ Nodes:
 Routes:
     agent -> tools                 the reply has tool calls
     agent -> agent                 answered without a search, not declining medical advice: sent back once
-    agent -> agent                 named an excluded subject, but no search excluded a topic: sent back once
+    agent -> agent                 named an excluded subject it did not look up or exclude: sent back once
     agent -> ask_user              medical advice declined: ask whether to search for studies instead
     agent -> verify_and_describe   final answer (searches done, or medical advice declined), or the step limit
     tools -> agent                 after the tool results
@@ -66,8 +66,8 @@ GRAPH_CHANGES = [
      "that reads the papers for every subject in the \"User excluded\" line. If no topic fits an excluded subject, say "
      "that it could not be filtered by topic and that the papers are checked for it instead.\n"
      "After a search, start your answer with one line: \"User excluded:\" and every subject the user asked to leave "
-     "out, in the user's words, separated by commas, whether or not a search could exclude it, or \"User excluded: "
-     "none\". Write nothing else on that line. Then write the note."),
+     "out, in the user's words and not the words you looked up, separated by commas, whether or not a search could "
+     "exclude it, or \"User excluded: none\". Write nothing else on that line. Then write the note."),
 ]
 GRAPH_SYSTEM_PROMPT = SYSTEM_PROMPT
 for old, new in GRAPH_CHANGES:
@@ -78,10 +78,11 @@ EXCLUDED_LINE = re.compile(r"^[\s*_]*(?:user\s+)?excluded[\s*_]*:(.*)$", re.IGNO
 BRACKETS = re.compile(r"\([^)]*\)|\[[^\]]*\]")  # text in brackets after a subject; removed so it is not read as a subject
 NOTHING = {"", "none", "nothing", "no", "n/a", "-"}
 VERIFY = "verify_and_describe"  # the node and the kind of its trace steps
-# sent once when the "User excluded:" line names subjects but no search excluded a topic
+# sent once when the "User excluded:" line names subjects that were not looked up, and no search excluded a topic
 NO_EXCLUSION = ("You named {subjects} as excluded, but no search excluded a topic. Look up each excluded subject with "
                 "find_topics, then search again with a tool whose name ends in _excluding. If no topic fits, give your "
                 "answer again.")
+KEPT_STEP = "the reply was empty or cut off: the answer before it is kept"
 NO_EXCLUSION_STEP = "named an excluded subject, but no search excluded a topic: asked once to exclude it"
 ASK = "ask_user"  # the node that pauses for the user's choice
 # the project's types that the checkpointer may read back from a saved state; others are refused
@@ -111,6 +112,12 @@ class Pause:
     options: list[str]
 
 
+def looked_up(subject: str, steps: list[Step]) -> bool:
+    """Whether a find_topics phrase has a word that starts like a word of the subject."""
+    phrases = " ".join(s.arguments or "" for s in steps if s.tool == LOOKUP).lower()
+    return any(re.search(rf"\b{re.escape(word[:5])}", phrases) for word in re.findall(r"[a-z]{4,}", subject.lower()))
+
+
 def read_excluded(text: str) -> tuple[list[str] | None, str]:
     """The subjects of the "User excluded:" line (or "Excluded:") and the text without it; None when the line is
     missing."""
@@ -134,6 +141,7 @@ class State(TypedDict, total=False):
     searches: int
     asked_to_search: bool  # the model answered before any search worked and was asked once to search
     asked_to_exclude: bool  # the model was asked once to exclude by topic, or the user dropped the exclusion by topic
+    kept_answer: str | None  # the answer that was sent back to exclude by topic
     again: bool  # the last model reply was sent back: ask the model again
     last_problems: set[str]  # the problems of the previous tool error; empty after a call that worked
     stopped: str | None  # None: the model answered; else "repeated error" or "step limit"
@@ -182,7 +190,7 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
                     {"role": "user", "content": first_message(state["request"], detected)}]
         return {"messages": messages, "steps": [step], "model_calls": 0, "searches": 0, "last_problems": set(),
                 "stopped": None, "exclusions": None, "asked_to_search": False, "offer": None,
-                "offered_search": False, "asked_to_exclude": False}
+                "offered_search": False, "asked_to_exclude": False, "kept_answer": None}
 
     def agent(state: State) -> State:
         reply = llm.chat(state["messages"], SCHEMAS)
@@ -211,15 +219,20 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
             update["steps"].append(Step(kind="send_back", seconds=0.0, output=NO_SEARCH_STEP))
             return update | {"asked_to_search": True, "again": True}
         if not reply.tool_calls:
-            update["exclusions"], update["model_text"] = read_excluded(reply.text or "")
-            if (update["exclusions"] and 0 < state["searches"] < MAX_SEARCHES and not state["asked_to_exclude"]
+            text = reply.text or ""
+            if state["kept_answer"] and (reply.cut_off or not text.strip()):
+                text = state["kept_answer"]
+                update["steps"].append(Step(kind="send_back", seconds=0.0, output=KEPT_STEP))
+            update["exclusions"], update["model_text"] = read_excluded(text)
+            missed = [s for s in update["exclusions"] or [] if not looked_up(s, state["steps"])]
+            if (missed and 0 < state["searches"] < MAX_SEARCHES and not state["asked_to_exclude"]
                     and state["model_calls"] + 1 < max_steps
                     and not any(s.arguments.get("excluding") for s in tools.searches)):
-                note = NO_EXCLUSION.format(subjects=", ".join(update["exclusions"]))
+                note = NO_EXCLUSION.format(subjects=", ".join(missed))
                 update["messages"] = state["messages"] + [{"role": "assistant", "content": reply.text or ""},
                                                           {"role": "user", "content": note}]
                 update["steps"].append(Step(kind="send_back", seconds=0.0, output=NO_EXCLUSION_STEP))
-                return update | {"asked_to_exclude": True, "again": True}
+                return update | {"asked_to_exclude": True, "kept_answer": text, "again": True}
             declined = state["searches"] == 0 and not needs_search(reply.text, 0)
             if pauses and declined and not state["offered_search"] and state["model_calls"] + 1 < max_steps:
                 update["offer"] = {"kind": "search", "question": f"{update['model_text']}\n\n{SEARCH_QUESTION}",
@@ -288,7 +301,7 @@ def build_graph(llm: LLM, tools: Tools, max_steps: int = MAX_STEPS, summarize: b
         chosen = next((o for o in offer["options"] if o["label"] == choice), None)
         steps = state["steps"] + [Step(kind="pause", seconds=0.0, output=f"{offer['question']}\nuser: {choice}")]
         messages = list(state["messages"])
-        update: State = {"offer": None, "steps": steps, "calls": [], "again": False}
+        update: State = {"offer": None, "steps": steps, "calls": [], "again": False, "kept_answer": None}
         if offer["kind"] == "search":  # the decline is not in the messages yet: the model answered without a call
             if chosen and chosen["label"] == NO:
                 return update

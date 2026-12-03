@@ -11,11 +11,11 @@ import json
 import pytest
 
 import test_agent as manual
-from rag.agent import MAX_SEARCHES, Answer, run_agent
+from rag.agent import MAX_SEARCHES, Answer, Step, run_agent
 from rag.agent_graph import (CHOSEN_NOTE, MEANING, MEANING_NOTE, NO, NO_EXCLUSION, SEARCH_QUESTION, STOP, STOP_NOTE,
-                             TYPED_NOTE, YES, YES_NOTE, GraphRun, Pause, build_graph, run_graph_agent)
+                             TYPED_NOTE, YES, YES_NOTE, GraphRun, Pause, build_graph, looked_up, run_graph_agent)
 from rag.search import SearchResult
-from rag.tools import Search
+from rag.tools import LOOKUP, Search
 from test_agent import *  # noqa: F401,F403  (the loop's tests, collected again for the graph)
 from test_agent import FakeLLM, FakeTools, answer, call, unshown
 
@@ -240,3 +240,25 @@ def test_an_applied_exclusion_is_not_sent_back():
     llm = FakeLLM(call("search_all_topics_excluding", '{"topics": ["A"], "excluding": ["C"]}'), answer(EXCLUDED_C), DESCRIBE)
     result = run_graph_agent("A but not C", llm, PauseTools(5))
     assert "send_back" not in [s.kind for s in result.steps]
+
+
+def test_an_excluded_subject_that_was_looked_up_is_not_sent_back():
+    tools = PauseTools(5)
+    tools.run_search, tools.run = tools.run, lambda name, args: (
+        "Closest topics ..." if name == LOOKUP else tools.run_search(name, args))
+    note = "User excluded: children\nPapers on A."
+    llm = FakeLLM(call(LOOKUP, '{"phrase": "child, pediatric"}'), call(), answer(note), DESCRIBE)
+    result = run_graph_agent("A but not in children", llm, tools)
+    assert "send_back" not in [s.kind for s in result.steps] and result.model_text == "Papers on A."
+
+
+def test_the_earlier_answer_is_kept_when_the_reply_is_empty_or_cut_off():
+    for bad in (answer(""), dataclasses.replace(answer("User exc"), cut_off=True)):
+        llm = FakeLLM(call(), answer(EXCLUDED_C), bad, answer('{"1": {"excluded": "C"}, "2": {"excluded": null, "sentence": "S."}}'))
+        result = run_graph_agent("A but not C", llm, PauseTools(5))
+        assert result.model_text == "Papers on A." and result.skipped == {"relish:1": "C"}
+
+
+def test_looked_up_matches_word_starts():
+    steps = [Step(kind="tool", seconds=0.0, tool=LOOKUP, arguments='{"phrase": "child, pediatric care"}')]
+    assert looked_up("children", steps) and not looked_up("cancer", steps)

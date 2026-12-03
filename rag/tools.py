@@ -58,10 +58,10 @@ def tool(name: str, description: str, properties: dict) -> dict:
 SCHEMAS = [
     tool(LOOKUP,
          "Look up the topic names for one part of the request. Call it for each part before searching by topics. "
-         "Pass that part as a short phrase with a few words that say what it is (\"BRCA1 gene, DNA repair, breast cancer\", not "
-         "\"BRCA1\"). This is a lookup, not a search: it finds no papers and does not count as a search.",
-         {"phrase": {"type": "string", "maxLength": MAX_PHRASE, "description": "the part of the request, rewritten with "
-                     "context"}}),
+         "Pass that part with two or three similar words or medical terms for the same subject, separated by commas "
+         "(\"eczema, dermatitis, skin inflammation\", not \"eczema\"). This is a lookup, not a search: it finds no papers and does not count as a search.",
+         {"phrase": {"type": "string", "maxLength": MAX_PHRASE, "description": "the part of the request and similar "
+                     "words, separated by commas"}}),
     tool("search_all_topics",
          "Find papers that carry every one of the given topics (AND), ranked by similarity to the user's request. "
          "Use for a request on one subject, or on two or three subjects together (\"bone health and nutrition\"). " + NOT_ABSTRACT,
@@ -86,12 +86,14 @@ SCHEMAS = [
          "sets no topic condition. Takes no arguments: the pasted abstract is taken from the request.",
          {}),
     tool("search_by_abstract_with_topics",
-         "Find papers similar to a pasted abstract that also carry at least one of the given topics. Use when the "
-         "user pastes an abstract and wants results on the same subject: pass the topics the user named, or the "
-         "abstract's detected topics. The pasted abstract is taken from the request; do not copy it.",
+         "Find papers similar to a pasted abstract that also carry at least one of the given topics. Use only "
+         "when the user names a subject the papers must be about, or asks for papers on the same subject only: pass the "
+         "topics of that subject, or the abstract's detected topics. A request for similar papers alone is not enough: "
+         "use search_by_abstract. The pasted abstract is taken from the request; do not copy it.",
          {"topics": topic_list(1, 5, "1 to 5 topics; every paper must carry at least one")}),
     tool("search_by_abstract_with_topics_excluding",
-         "Like search_by_abstract_with_topics, but papers carrying any of the excluded topics are left out.",
+         "Like search_by_abstract_with_topics, but papers carrying any of the excluded topics are left out. Use only when "
+         "the user also names a subject the papers must be about.",
          {"topics": topic_list(1, 5, "1 to 5 topics; every paper must carry at least one"),
           "excluding": topic_list(1, 3, "1 to 3 topics no paper may carry")}),
     tool("search_by_abstract_excluding",
