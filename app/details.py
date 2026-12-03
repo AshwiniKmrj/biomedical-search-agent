@@ -9,8 +9,9 @@ from rag.search import Paper
 from rag.tools import Search, name_key
 from rag.verify_and_describe import Verification
 
-PERCENTAGES = ("*There are about 300 topics, and each can contribute to a match, some more than others. The percentage is the "
-               "share of one topic: 50% means half of the match came from that topic alone.*")
+PERCENTAGES = ("*There are about 300 topics, and each can contribute to the similarity, some more than others. The "
+               "percentage is the share of one topic among all topics: 50% means half of the topic match came from that "
+               "topic alone.*")
 
 
 def plain(text: str) -> str:
