@@ -1,5 +1,6 @@
 # Evaluation
 
+The evaluation requests and hand labels are not in this repository. All hand labels were made by the author.
 
 ## 1. Retrieval: does the search find the right papers?
 
@@ -16,11 +17,11 @@ nDCG@10 measures the order of the whole top 10. MRR@10 measures how high the fir
 
 - **Why fine-tune:** the agent's topic filters and exclusions need readable topics, which the base model doesn't have. Search quality stays the same: the two models are within 0.02 on every metric.
 - **Keyword baselines:** simple, untuned implementations.
-- **Through the agent:** NFCorpus also shows whether the agent ranks worse than vector search on its own. On 30 of its queries, which are short and have no exclusions, it does not: nDCG@10 0.28 for the agent, 0.29 for vector search, within the noise. Topics come from the same embedding that ranks the papers, so the ranking already reflects them; they are useful for conditions and exclusions, not for better ranking.
+- **Through the agent:** NFCorpus also shows whether the agent ranks worse than vector search on its own. On 30 of its queries, which are short and have no exclusions, it does not: on those 30, nDCG@10 is 0.28 for the agent and 0.29 for vector search, within the noise. Topics come from the same embedding that ranks the papers, so the ranking already reflects them; they are useful for conditions and exclusions, not for better ranking.
 
 ## 2. Generation: are the summaries true to the abstract?
 
-The check follows RAGAS faithfulness: each summary is split into single claims, and a judge model decides whether the paper's title and abstract support each one. That gives 546 claims from the 159 summaries of the test run. Three models judged the same claims. None of them wrote the summaries (`gpt-oss-120b` did).
+The check follows RAGAS faithfulness: each summary is split into single claims, and a judge model decides whether the paper's title and abstract support each one. That gives 546 claims from the 159 summaries written for the 30 test requests in section 3 that returned papers. Three models judged the same claims. None of them wrote the summaries (`gpt-oss-120b` did).
 
 | Judge model | Claims supported |
 |---|---|
@@ -36,7 +37,7 @@ The check follows RAGAS faithfulness: each summary is split into single claims, 
 
 ## 3. Agent: does it pick the right tools?
 
-32 handwritten requests, not used for tuning, run once with the LangGraph agent. Each request lists which first search counts as correct.
+32 handwritten requests, not used for tuning, run once with the LangGraph agent. For each request, one or more first searches are marked as correct. With only one wanted topic, "all of" and "any of" mean the same, so both count. When no topic fits part of a request, a search that leaves that part out also counts.
 
 | Request type | Correct first choice |
 |---|---|
@@ -63,7 +64,7 @@ They ran on three sets of requests, 23 in total. For each method, the first 3 pa
 
 | Set | Requests | Vector search | + keyword filter | Agent |
 |---|---|---|---|---|
-| Test requests with an exclusion | 10 | 8 / 30 | 0 / 29 | 0 / 26 |
+| Test requests with an exclusion: 8 with topics, 2 with a pasted abstract | 10 | 8 / 30 | 0 / 29 | 0 / 26 |
 | Excluded subject usually written with other words (e.g. "medication" vs. "antidepressants") | 5 | 5 / 15 | 5 / 15 | 1 / 15 |
 | Two topics with a close exclusion, or two exclusions | 8 | 15 / 24 | 8 / 24 | 1 / 24 |
 | **All** | **23** | **28 / 69 (41%)** | **13 / 68 (19%)** | **2 / 65 (3%)** |

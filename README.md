@@ -26,8 +26,8 @@ Each part of the system was evaluated separately: exclusion enforcement, retriev
 |---|---|
 | **Exclusion enforcement** | Reduced papers on excluded subjects from 41% (vector search) and 19% (keyword filtering) to 3% (agent) |
 | **Retrieval** | Outperformed BM25 and TF-IDF on RELISH and NFCorpus; fine-tuning preserved base-model retrieval quality |
-| **Summary faithfulness** | 89–96% of summary claims supported by the paper abstract (RAGAS faithfulness, three different judge models) |
-| **Agent tool selection** | Correct first search tool in 29 of 32 handwritten test requests |
+| **Summary faithfulness** | 89–96% of summary claims supported by the paper abstract (RAGAS-style faithfulness, three different judge models) |
+| **Agent tool selection** | Correct first action (the right search, or declining medical advice) in 29 of 32 handwritten test requests |
 
 Exclusion results come from hand labels of the first 3 results for 23 requests. Retrieval was tested on two public benchmarks with human relevance judgments. The agent's test requests were not used for tuning.
 
@@ -39,16 +39,16 @@ See [EVALS.md](EVALS.md) for setups, detailed results, comparisons and failure a
 
 | Step | What it does |
 |---|---|
-| `detect` | Embeds the request and extracts topics |
+| `detect` | Embeds the request; for a pasted abstract, also lists its strongest topics |
 | `agent` | The LLM selects the next tool or generates the final response |
 | `tools` | Looks up topics or searches the papers in Postgres with pgvector |
-| `ask_user` | Requests clarification when constraints produce no results or when medical-advice guardrails require user confirmation |
+| `ask_user` | Pauses for the user: offers changes with their paper counts when no paper matches all conditions, or asks whether to search for studies after declining a medical-advice request |
 | `verify_and_describe` | Checks candidate abstracts against exclusions and generates one-sentence summaries |
 | `finish` | Assembles the final response |
 
 **Stack:** Python, LangGraph, PostgreSQL/pgvector, Gradio, Docker, pytest (210 tests), and optional LangSmith tracing. The system supports OpenAI-compatible APIs and was developed and tested with gpt-oss-120b via Groq.
 
-**Two interchangeable agents:** a framework-free tool-calling loop (rag/agent.py) and a LangGraph implementation (rag/agent_graph.py) share the same tools. LangGraph adds workflow management, human-in-the-loop interactions, and exclusion verification.
+**Two agent implementations:** the app uses the LangGraph agent (rag/agent_graph.py). A simpler framework-free tool-calling loop (rag/agent.py) uses the same tools, without the pauses and the exclusion check.
 
 <details>
 <summary>The agent's 10 tools</summary>
@@ -61,7 +61,7 @@ See [EVALS.md](EVALS.md) for setups, detailed results, comparisons and failure a
 | `search_by_abstract` | Finds papers similar to a pasted abstract |
 | `search_by_abstract_with_topics` | Combines abstract similarity with topic filtering |
 | `search_by_description` | Finds papers by semantic similarity, when no topic fits |
-| `..._excluding` | Corresponding four searches that exclude papers about specified topics |
+| `..._excluding` | Versions of the four searches above, except `search_by_description`, that also exclude papers about specified topics |
 
 All searches rank papers by similarity; searches with topics also move up papers that carry those topics strongly.
 </details>
@@ -72,7 +72,7 @@ All searches rank papers by similarity; searches with topics also move up papers
 - **Exclusions can't be dropped silently.** Exclusion tools require an explicit `excluding` argument.
 - **No invented topic names.** Topic names must come from a topic lookup; an unknown name returns an error with the closest valid names.
 - **Errors go back to the agent.** Invalid tool calls are checked against the schema and returned as errors for the agent to fix. The same error twice in a row stops the run.
-- **Bounded execution.** At most 8 model calls and 3 searches per request, and tool output is capped in length.
+- **Bounded execution.** At most 8 agent model calls and 3 searches per request (topic lookups not counted), and tool output is capped in length.
 - **Medical advice is declined.** Requests for personal medical advice get no search; the agent offers to search for studies instead.
 
 ## Embedding model
@@ -108,17 +108,17 @@ The retrieval system uses a custom sentence embedding model based on an Alibaba 
 ## Next steps
 
 - **Multi-turn refinement.** Let users provide feedback on retrieved papers, such as "more like this" or "less like this", and iteratively refine the existing search while preserving its context and constraints.
-- **Larger paper collection.** Expand beyond the current 10,000 papers to cover a broader range of biomedical literature.
+- **Larger paper collection.** Expand beyond the current collection of approximately 10,000 papers to cover a broader range of biomedical literature.
 
 ## Running it
 
-The embedding model is not public, so the app can't be run from this repo alone. With the model:
+The embedding model is not public, so the app can't be run from this repo alone. With the model and Python 3.12:
 
 ```bash
 pip install -r requirements.txt
 cp .env.example .env               # fill in the settings
 docker compose up -d               # Postgres with pgvector
-python -I scripts/build_dataset.py
+python scripts/build_dataset.py
 python -m scripts.index
 python -m app.main                 # http://localhost:7860
 ```

@@ -1,4 +1,4 @@
-"""The example requests of the search page."""
+"""The example requests of the search page. The example abstract is from RELISH (PMID 26086181, CC BY 4.0)."""
 
 ABSTRACT = (
     "Incidence of dementia and subtypes: A cohort study in four regions in China.\n\n"
