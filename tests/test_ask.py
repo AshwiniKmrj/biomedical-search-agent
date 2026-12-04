@@ -29,6 +29,14 @@ def test_check_first_tool_and_exclusion():
     assert check(liver, {**record, "excluded_subject": "alcohol"})["exclusion_ok"] is True
 
 
+def test_all_of_and_any_of_are_the_same_with_one_topic():
+    record = {"expect_first_tool": ["search_any_topic"], "excluded_subject": None}
+    one = answer_with(("search_all_topics", {"topics": ["Lungs"]}, False))
+    two = answer_with(("search_all_topics", {"topics": ["Lungs", "Heart"]}, False))
+    assert check(one, record)["first_tool_ok"] is True
+    assert check(two, record)["first_tool_ok"] is False
+
+
 def test_test_file_needs_allow_test(monkeypatch):
     monkeypatch.setattr("sys.argv", ["ask", "--file", "eval/test_requests.jsonl"])
     with pytest.raises(SystemExit):

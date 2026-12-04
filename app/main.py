@@ -34,8 +34,8 @@ SCOPE = ("**Scope and limitations:** This tool searches a collection of approxim
 FEATURES = [
     ("Two ways to search", "Describe a topic to find papers about it, or paste an abstract to find similar papers. "
                            "With either, you can add topics you want and topics you don't want."),
-    ("Leaves out what you don't want", "Add \"but not about diet\", and the AI also reads the abstracts to filter out "
-                                       "papers about it."),
+    ("Filters out what you don't want", "Add \"but not about diet\", and the AI also reads the abstracts to remove "
+                                         "papers about it."),
     ("Refines the search with you", "If no paper matches all your conditions, the agent asks you a question and offers "
                                     "options to refine the search."),
     ("Transparent results", "See which searches were run and which topics each paper has in common with your "
@@ -46,12 +46,38 @@ UNAVAILABLE = "The language model is currently unavailable. Please try again in 
 CSS = """
 #request textarea { font-size: 1.15rem; min-height: 4.2rem; }
 @media (max-width: 600px) { #request textarea { min-height: 8rem; } }
-#scope, #pause { padding: 12px 16px; border-left: 4px solid var(--tint); border-radius: 6px;
+.gradio-container > main, .gradio-container .main { max-width: 1040px !important; margin: 0 auto !important; }
+footer { display: none !important; }
+h1 { font-size: 2.1rem !important; letter-spacing: -0.02em; color: var(--accent) !important; }
+:root { --accent: #0f766e; }
+.dark { --accent: #5eead4; }
+#controls button.primary, #pause button.primary { max-width: 220px; border-radius: 999px; }
+#scope, #pause { padding: 12px 16px; border-left: 4px solid var(--tint); border-radius: 10px;
                  background: color-mix(in srgb, var(--tint) 9%, transparent); }
-#scope { --tint: #3b82f6; }
-#pause { --tint: var(--primary-500); }
+#scope { --tint: #0f766e; font-size: 0.92rem; }
+#pause { --tint: #f59e0b; }
 #disclaimer { text-align: center; opacity: 0.75; }
+.paper { margin: 0 0 14px; padding: 16px 20px; border: 1px solid var(--border-color-primary); border-radius: 14px;
+         background: var(--block-background-fill); }
+.paper-title { font-size: 1.05rem; font-weight: 600; }
+.paper-summary { margin: 6px 0 10px; }
+.paper-topics { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; font-size: 0.85rem; }
+.paper-topic { padding: 2px 10px; border-radius: 999px; color: var(--accent);
+               background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.paper a { color: var(--accent); font-weight: 600; }
+.paper details { margin-top: 8px; }
+.paper summary { cursor: pointer; color: var(--accent); }
 """
+THEME = gr.themes.Soft(
+    primary_hue="teal", secondary_hue="teal", neutral_hue="slate", radius_size="lg",
+    font=["Segoe UI", "system-ui", "sans-serif"], font_mono=["Consolas", "monospace"],
+).set(  # darker than the theme's own teal, so the text is easy to read
+    button_primary_background_fill="*primary_700", button_primary_background_fill_hover="*primary_800",
+    button_primary_background_fill_dark="*primary_700", button_primary_background_fill_hover_dark="*primary_600",
+    body_background_fill="*neutral_100", checkbox_border_color="*neutral_400",
+    block_label_text_color="*primary_800", block_title_text_color="*primary_800",
+    block_title_text_color_dark="*primary_100", block_label_text_color_dark="*primary_100",
+)
 HIDDEN = "hidden"  # in the page, but not visible
 # JavaScript: an inert element takes no clicks and no typing
 SET_LOCK = ("() => {{ document.querySelectorAll('#controls, #pause, #more').forEach("
@@ -184,7 +210,7 @@ def build_page(llm: LLM, verify_llm: LLM, searcher: Searcher) -> gr.Blocks:
 
 
 def main() -> None:
-    build_page(LLM.load(), LLM(verify_settings()), Searcher.load()).launch(css=CSS)
+    build_page(LLM.load(), LLM(verify_settings()), Searcher.load()).launch(css=CSS, theme=THEME)
 
 
 if __name__ == "__main__":

@@ -93,7 +93,7 @@ def test_skipped_papers_are_replaced_by_the_next_ones():
     assert "Excluded by the user: surgery" in sent and "[8] Paper 8\nAbstract: Abstract of relish:8." in sent and "Paper 9" not in sent
     assert result.model_text == "I searched by meaning." and result.text.startswith("I searched by meaning.")
     assert "5. Paper 7\n   https://pubmed.ncbi.nlm.nih.gov/7/\n   Studies thing 7.\nPapers about surgery were " \
-           "left out." in result.text and "2 papers" not in result.text and "Paper 2" not in result.text
+           "filtered out." in result.text and "2 papers" not in result.text and "Paper 2" not in result.text
     assert "Left out (2):\n- Paper 2 (https://pubmed.ncbi.nlm.nih.gov/2/): surgery" in result.details
     assert result.skipped == {"relish:2": "surgery", "relish:4": "surgery"}
     assert [s.output for s in result.steps if s.kind == VERIFY] == ["8 papers checked for surgery, 2 left out"]
@@ -108,7 +108,7 @@ def test_too_few_kept_checks_the_missing_papers_plus_two():
     second = checker.requests[1][1]["content"]
     assert "[1] Paper 9" in second and "[5] Paper 13" in second and "Paper 8\n" not in second
     assert shown_ids(tools) == ["relish:7", "relish:8", "relish:9", "relish:10", "relish:11"]
-    assert "Papers about surgery were left out." in result.text
+    assert "Papers about surgery were filtered out." in result.text
 
 
 def test_a_search_with_no_more_papers_shows_what_is_left():
@@ -185,7 +185,7 @@ def test_only_the_final_search_is_checked_and_shown():
     assert shown_ids(tools) == [f"relish:{n}" for n in range(1, 6)]  # the first search is untouched
     assert [p.id for p in tools.searches[1].result.results] == [f"relish:{n}" for n in range(2, 7)]
     assert result.skipped == {"relish:1": "surgery"}
-    assert "Search 1" not in result.text and "Search 2: " in result.text and "Papers about surgery were left out." in result.text
+    assert "Search 1" not in result.text and "Search 2: " in result.text and "Papers about surgery were filtered out." in result.text
     assert '"spine treatment"): the 5 nearest papers\n' in result.details
     assert '"back pain"): the 5 nearest papers\n' in result.details
 
@@ -211,11 +211,11 @@ def test_one_plain_line_per_excluded_subject_without_counts():
     shown = [paper(1), paper(2)]
     v = Verification(["surgery", "children"])
     assert result_lines(v, [(paper(3), "surgery"), (paper(4), "surgery")], shown) == [
-        "Papers about surgery were left out.", "No paper here is about children."]
+        "Papers about surgery were filtered out.", "No paper here is about children."]
     assert result_lines(Verification([]), [], shown) == []
     v.unchecked = {"relish:2"}
     assert result_lines(v, [(paper(3), "surgery")], shown) == [
-        "Papers about surgery were left out.",
+        "Papers about surgery were filtered out.",
         "Some of these papers were not checked for surgery, children: the check failed."]
     assert details_lines(v, [(paper(3), "surgery")], shown) == [
         "Left out (1):\n- Paper 3 (https://pubmed.ncbi.nlm.nih.gov/3/): surgery",

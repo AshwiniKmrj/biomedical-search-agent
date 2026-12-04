@@ -14,9 +14,9 @@ ABSTRACT = (
     "dementia in Chinese population is comparable with that in Europe and United States."
 )
 EXAMPLES = [  # (label, request)
-    ("Simple search: how diet affects depression", "papers on how diet affects depression"),
-    ("Two subjects: kidney disease and depression", "papers on chronic kidney disease and depression"),
-    ("Leave something out: obesity and sleep, not diet",
+    ("Papers on how diet affects depression", "papers on how diet affects depression"),
+    ("Papers on kidney disease and depression", "papers on chronic kidney disease and depression"),
+    ("Papers on obesity and sleep, but not about diet",
      "papers on obesity and sleep, but not about diet"),
     ("Papers like this abstract: dementia in China", "Find papers like this one:\n\n" + ABSTRACT),
 ]

@@ -38,7 +38,7 @@ def test_excluded_topics_and_the_papers_left_out_or_not_checked():
     found = search("search_all_topics_excluding", {"topics": ["A"], "excluding": ["D"]}, 1, [paper(1)])
     check = Verification(["diet"], skipped={0: [(paper(2), "diet")]}, unchecked={"p1"})
     text = search_details([found], check)
-    assert "all of *A*, leaving out *D* · 1 paper\n" in text
+    assert "all of *A*, filtering out *D* · 1 paper\n" in text
     assert "- Paper 2 (about diet)" in text
     assert "because the check failed:\n\n- Paper 1" in text
 

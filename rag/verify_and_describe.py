@@ -243,7 +243,7 @@ def result_lines(verification: Verification, skipped: list[tuple[Paper, str]], s
             return [f"The {len(skipped)} closest papers were all about {about}. The others were not checked."]
         return [f"All papers found were about {about}."]
     unchecked = [p for p in shown if p.id in verification.unchecked]
-    lines = [f"Papers about {s} were left out." if s in left_out else f"No paper here is about {s}."
+    lines = [f"Papers about {s} were filtered out." if s in left_out else f"No paper here is about {s}."
              for s in verification.subjects if s in left_out or not unchecked]
     if unchecked:
         which = "These papers were" if len(unchecked) == len(shown) else "Some of these papers were"

@@ -68,13 +68,28 @@ def save(answer: Answer, name: str, extra: dict | None = None) -> Path:
     return path
 
 
+# with one wanted topic, "all of" and "any of" find the same papers
+SAME_WITH_ONE_TOPIC = {"search_all_topics": "search_any_topic",
+                       "search_all_topics_excluding": "search_any_topic_excluding"}
+SAME_WITH_ONE_TOPIC |= {v: k for k, v in SAME_WITH_ONE_TOPIC.items()}
+
+
+def first_tool_ok(tool: str | None, arguments: str | None, expected: list) -> bool:
+    """Whether the first search is one the request expects; with one wanted topic, all-of and any-of both count."""
+    if tool in expected:
+        return True
+    topics = json.loads(arguments).get("topics", []) if arguments else []
+    return len(topics) == 1 and SAME_WITH_ONE_TOPIC.get(tool) in expected
+
+
 def check(answer: Answer, record: dict) -> dict:
     """Rough automatic checks against the file's expectations; reading the trace is still the real check."""
     # searches only: lookups are not searches
     used = [s for s in answer.steps if s.kind == "tool" and not s.error and s.tool != LOOKUP]
     tools_used = [s.tool for s in used]
     first = tools_used[0] if tools_used else None
-    checks = {"first_tool": first, "first_tool_ok": first in record["expect_first_tool"],
+    checks = {"first_tool": first, "first_tool_ok": first_tool_ok(first, used[0].arguments if used else None,
+                                                                record["expect_first_tool"]),
               "lookups": sum(1 for s in answer.steps if s.kind == "tool" and s.tool == LOOKUP)}
     subject = record.get("excluded_subject")
     if subject:

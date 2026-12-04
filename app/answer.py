@@ -1,5 +1,5 @@
-"""The answer of the search page, as Markdown: the agent's note, then each paper with its summary, topics, link
-and abstract.
+"""The answer of the search page, as Markdown: the agent's note, then a card (HTML) for each paper with its summary,
+topics, link and abstract.
 
     text = answer_text(answer, run.tools.searches, run.verification, abstracts)
 """
@@ -7,13 +7,13 @@ and abstract.
 import html
 import re
 
-from app.details import TITLE, carried, plain, shown_title, strongest
+from app.details import TITLE, carried, plain
 from rag.agent import Answer
 from rag.search import Paper
 from rag.tools import Search, final_search, name_key
 from rag.verify_and_describe import Verification, result_lines
 
-MAX_TOPICS = 2  # topics in common shown under a paper; more only when it carries more of the searched topics
+MAX_TOPICS = 3  # topics shown on a card; more only when the paper carries more of the searched topics
 URL = re.compile(r"(https?://\S+)")
 
 
@@ -38,25 +38,33 @@ def heading(search: Search) -> str:
     return count + (f" ({shown} shown)" if 0 < shown < result.papers_kept else "")
 
 
-def topics_in_common(paper: Paper, wanted: list[str]) -> list[str]:
-    """All searched topics the paper carries, then its strongest topics in common up to MAX_TOPICS; each topic once."""
+def card_topics(paper: Paper, wanted: list[str]) -> list[str]:
+    """The paper's topics: all searched ones it carries, then its strong ones up to MAX_TOPICS, each topic once. When
+    that gives none, its strongest soft topic."""
     names = carried(paper, wanted)
     seen = {name_key(t) for t in names}
-    others = [t for t, _ in strongest(paper) if name_key(t) not in seen]
-    return names + others[:max(0, MAX_TOPICS - len(names))]
+    others = [t for t in paper.topics_strong if name_key(t) not in seen]
+    return names + others[:max(0, MAX_TOPICS - len(names))] or paper.topics_soft[:1]
+
+
+def escaped(text: str) -> str:
+    """Text for HTML, on one line: a blank line would end the HTML block in Markdown."""
+    return html.escape(" ".join(text.split()))
 
 
 def entry(n: int, paper: Paper, sentence: str | None, abstract: str | None, wanted: list[str]) -> str:
-    """One paper: title, summary and topics in common when there are any, link, and the abstract to fold out."""
-    link = f"[{paper.link.removeprefix('https://').rstrip('/')}]({paper.link})" if paper.link else "not available"
-    lines = [f"**{n}. {shown_title(paper)}**"] + ([plain(sentence)] if sentence else [])
-    if topics := topics_in_common(paper, wanted):
-        lines.append("Topics in common: " + " · ".join(plain(t) for t in topics))
-    lines.append(f"Link: {link}")
-    text = "  \n".join(lines)
-    if abstract:  # on one line: a blank line would end the HTML block
-        text += f"\n\n<details><summary>Abstract</summary>{html.escape(' '.join(abstract.split()))}</details>"
-    return text
+    """The card of one paper: title, summary and topics when there are any, link, and the abstract to fold out."""
+    parts = [f'<div class="paper-title">{n}. {escaped(paper.full_title or paper.title)}</div>']
+    if sentence:
+        parts.append(f'<div class="paper-summary">{escaped(sentence)}</div>')
+    if topics := card_topics(paper, wanted):
+        labels = "".join(f'<span class="paper-topic">{escaped(t)}</span>' for t in topics)
+        parts.append(f'<div class="paper-topics">Topics: {labels}</div>')
+    parts.append(f'<a href="{html.escape(paper.link)}" target="_blank" rel="noopener">Open paper</a>' if paper.link
+                 else "<span>No link available</span>")
+    if abstract:
+        parts.append(f"<details><summary>Abstract</summary>{escaped(abstract)}</details>")
+    return f'<div class="paper">{"".join(parts)}</div>'
 
 
 def answer_text(answer: Answer, searches: list[Search], verification: Verification | None,

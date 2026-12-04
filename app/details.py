@@ -14,8 +14,9 @@ TITLE = "Why these papers?"
 MIN_SHARE = 0.10  # a topic in common with a smaller share is not shown, unless it is the strongest
 PERCENTAGES = ("*Topics are one reason a paper matched your search, but other factors also contribute. There are "
                "about 300 topics, and each can contribute to the similarity, some more than others. The percentage "
-               "is the share of one topic among all topics: 50% means half of the topic match came from that topic "
-               "alone.*")
+               "is the share of one topic among all topics: 50% means half of the topic match came from that topic, "
+               "and the other half from other topics. A lower percentage does not mean a weaker match, only that "
+               "more topics contributed.*")
 
 
 def plain(text: str) -> str:
@@ -42,7 +43,7 @@ def heading(search: Search) -> str:
     else:
         what = ("all of " if search.tool.startswith("search_all_topics") else "any of ") + topics
     if args.get("excluding"):
-        what += ", leaving out " + ", ".join(f"*{plain(t)}*" for t in args["excluding"])
+        what += ", filtering out " + ", ".join(f"*{plain(t)}*" for t in args["excluding"])
     if result.mode_used != "topics":
         found = f"the {len(result.results)} nearest papers"
     else:
@@ -84,7 +85,7 @@ def search_details(searches: list[Search], verification: Verification | None) ->
             parts.append(table(search))
         left_out = verification.skipped.get(n, []) if verification else []
         if left_out:
-            parts.append("Left out after reading the abstract:\n\n"
+            parts.append("Filtered out after reading the abstract:\n\n"
                          + "\n".join(f"- {linked(paper)} (about {plain(subject)})" for paper, subject in left_out))
         unchecked = [p for p in search.result.results if verification and p.id in verification.unchecked]
         if unchecked:
