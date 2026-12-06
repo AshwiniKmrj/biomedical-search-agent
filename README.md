@@ -2,7 +2,7 @@
 
 An AI-powered biomedical literature search system combining **custom fine-tuned embeddings, interpretable topic representations, and LLM agents** to make scientific literature search more precise and explainable.
 
-Unlike conventional semantic search, it combines topic-level filtering with a second-stage LLM verification step to reduce papers on excluded subjects. In a manually labelled evaluation of 23 requests, the share of returned papers about excluded subjects dropped from 41% with plain vector search to 3%.
+Unlike conventional semantic search, it combines topic-level filtering with a second-stage LLM verification step to reduce papers on excluded subjects. In a hand-labelled evaluation of 23 requests, including deliberately hard ones, papers about excluded subjects dropped from 41% with plain vector search to 3%.
 
 Search using a research question, a pasted abstract, or topics to include and exclude. The agent retrieves relevant papers and generates concise, one-sentence summaries of each. Built with LangGraph over approximately 10,000 biomedical papers.
 
