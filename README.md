@@ -37,7 +37,11 @@ See [EVALS.md](EVALS.md) for setups, detailed results, comparisons and failure a
 
 ![Architecture: indexing and search, with the LangGraph agent, the embedding model, Postgres and the LLM](docs/architecture.png)
 
+<details>
+<summary>The agent graph, drawn by LangGraph from the code</summary>
+
 <img src="docs/agent_graph.png" alt="Agent graph, drawn by LangGraph from the code" width="360">
+</details>
 
 | Step | What it does |
 |---|---|
