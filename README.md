@@ -66,6 +66,16 @@ See [EVALS.md](EVALS.md) for setups, detailed results, comparisons and failure a
 All searches rank papers by similarity; searches with topics also move up papers that carry those topics strongly.
 </details>
 
+## Demos
+
+**Topic filtering.** The user asks: *"Papers on hypertension, but not about diet."* The agent translates the request into search constraints, finding papers about *Hypertension* while excluding *Diet*. An LLM then verifies the abstracts of the top results, catching an additional diet-related paper that the topic filter missed.
+
+https://github.com/user-attachments/assets/24816ecb-c863-4a52-bb80-c097bfdd5d50
+
+**Human-in-the-loop.** The user asks: *"Papers on both microplastic pollution and diabetes complications."* When no paper matches both topics, the agent pauses, explains why, and offers ways to broaden the search. It shows how many papers each relaxed constraint would retrieve and also offers a semantic search. The user chooses semantic search, and the agent finds related research connecting diabetes with other pollutants, such as PCBs and pesticides.
+
+https://github.com/user-attachments/assets/6156f9ca-c526-4695-9deb-57ca6185c666
+
 ## Reliability measures
 
 - **Separate tools for each decision.** AND, OR, exclusion and abstract searches are separate tools with their own schemas.
