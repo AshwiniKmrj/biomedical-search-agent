@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowT" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrowV" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="600" fill="#ffffff"/>
+
+  <!-- bands -->
+  <rect x="20" y="20" width="1160" height="160" rx="16" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="40" y="48" font-size="14" font-weight="600" fill="#64748b" letter-spacing="1">INDEXING · RUN ONCE</text>
+  <rect x="20" y="200" width="1160" height="380" rx="16" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="40" y="228" font-size="14" font-weight="600" fill="#64748b" letter-spacing="1">SEARCH · EACH REQUEST</text>
+
+  <!-- LangGraph container -->
+  <rect x="322" y="250" width="498" height="290" rx="14" fill="#f0fdfa" stroke="#14b8a6" stroke-dasharray="6 4"/>
+  <text x="342" y="276" font-size="15" font-weight="700" fill="#0f766e">LangGraph agent</text>
+
+  <!-- arrows (drawn first so boxes sit on top) -->
+  <g fill="none" stroke="#475569" stroke-width="1.8">
+    <path d="M260,108 H458" marker-end="url(#arrow)"/>
+    <path d="M742,108 H928" marker-end="url(#arrow)"/>
+    <path d="M470,300 C470,240 560,220 580,152" marker-end="url(#arrow)"/>
+    <path d="M590,320 H880 C980,320 1045,260 1045,160" marker-end="url(#arrow)"/>
+    <path d="M470,380 V478 H568" marker-end="url(#arrow)"/>
+    <path d="M200,345 H338" marker-end="url(#arrow)"/>
+    <path d="M684,520 V562 H115 V422" marker-end="url(#arrow)"/>
+  </g>
+  <g fill="none" stroke="#d97706" stroke-width="1.6">
+    <path d="M590,352 H770 C850,352 870,412 928,412" marker-start="url(#arrowT)" marker-end="url(#arrowT)"/>
+    <path d="M800,470 C860,470 890,450 928,446" marker-start="url(#arrowT)" marker-end="url(#arrowT)"/>
+  </g>
+  <path d="M338,370 H204" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrowV)"/>
+
+  <!-- arrow labels -->
+  <g font-size="13" fill="#334155">
+    <text x="565" y="215" text-anchor="start">embed request</text>
+    <text x="715" y="311" text-anchor="middle">topic filters + similarity search</text>
+    <text x="690" y="343" text-anchor="middle" fill="#b45309">LLM call: choose tools</text>
+    <text x="480" y="440" text-anchor="start">top candidates</text>
+    <text x="1045" y="494" text-anchor="middle" fill="#b45309">LLM call: check abstracts,</text>
+    <text x="1045" y="510" text-anchor="middle" fill="#b45309">write summaries</text>
+    <text x="262" y="337" text-anchor="middle">request</text>
+    <text x="400" y="556" text-anchor="middle">papers, summaries, shared topics</text>
+  </g>
+  <text x="262" y="392" font-size="13" fill="#6d28d9" text-anchor="middle">human-in-the-loop</text>
+  <text x="262" y="408" font-size="13" fill="#6d28d9" text-anchor="middle">user refines</text>
+  <text x="262" y="424" font-size="13" fill="#6d28d9" text-anchor="middle">the request</text>
+
+  <!-- Indexing: data -->
+  <g filter="url(#shadow)">
+    <path d="M60,72 a90,14 0 0,1 180,0 v72 a90,14 0 0,1 -180,0 z" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  </g>
+  <path d="M60,72 a90,14 0 0,0 180,0" fill="none" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="150" y="112" font-size="15" font-weight="600" fill="#1e293b" text-anchor="middle">RELISH + NFCorpus</text>
+  <text x="150" y="133" font-size="13" fill="#64748b" text-anchor="middle">~10,000 abstracts</text>
+
+  <!-- Embedding model -->
+  <g filter="url(#shadow)">
+    <rect x="460" y="62" width="280" height="88" rx="12" fill="#0f766e"/>
+  </g>
+  <text x="600" y="94" font-size="16" font-weight="700" fill="#ffffff" text-anchor="middle">Embedding model</text>
+  <text x="600" y="115" font-size="13" fill="#ccfbf1" text-anchor="middle">fine-tuned, runs locally</text>
+  <text x="600" y="134" font-size="13" fill="#ccfbf1" text-anchor="middle">vector + readable topics</text>
+
+  <!-- Postgres -->
+  <g filter="url(#shadow)">
+    <path d="M930,72 a115,14 0 0,1 230,0 v72 a115,14 0 0,1 -230,0 z" fill="#ffffff" stroke="#0e7490" stroke-width="1.5"/>
+  </g>
+  <path d="M930,72 a115,14 0 0,0 230,0" fill="none" stroke="#0e7490" stroke-width="1.5"/>
+  <text x="1045" y="110" font-size="15" font-weight="600" fill="#1e293b" text-anchor="middle">PostgreSQL + pgvector</text>
+  <text x="1045" y="131" font-size="13" fill="#64748b" text-anchor="middle">vector and topics per paper</text>
+
+  <!-- Gradio -->
+  <g filter="url(#shadow)">
+    <rect x="40" y="320" width="160" height="100" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  </g>
+  <text x="120" y="364" font-size="16" font-weight="600" fill="#1e293b" text-anchor="middle">Gradio page</text>
+  <text x="120" y="386" font-size="13" fill="#64748b" text-anchor="middle">request, choices,</text>
+  <text x="120" y="403" font-size="13" fill="#64748b" text-anchor="middle">results</text>
+
+  <!-- Agent -->
+  <g filter="url(#shadow)">
+    <rect x="340" y="300" width="250" height="80" rx="12" fill="#ffffff" stroke="#0f766e" stroke-width="2"/>
+  </g>
+  <text x="465" y="335" font-size="16" font-weight="700" fill="#0f766e" text-anchor="middle">Agent</text>
+  <text x="465" y="357" font-size="13" fill="#475569" text-anchor="middle">tool calling, pauses for the user</text>
+
+  <!-- Verify and describe -->
+  <g filter="url(#shadow)">
+    <rect x="570" y="430" width="230" height="90" rx="12" fill="#ffffff" stroke="#0f766e" stroke-width="2"/>
+  </g>
+  <text x="685" y="462" font-size="16" font-weight="700" fill="#0f766e" text-anchor="middle">Verify and describe</text>
+  <text x="685" y="484" font-size="13" fill="#475569" text-anchor="middle">exclusion check,</text>
+  <text x="685" y="502" font-size="13" fill="#475569" text-anchor="middle">one-sentence summaries</text>
+
+  <!-- LLM -->
+  <g filter="url(#shadow)">
+    <rect x="930" y="380" width="230" height="90" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  </g>
+  <text x="1045" y="414" font-size="16" font-weight="700" fill="#92400e" text-anchor="middle">LLM</text>
+  <text x="1045" y="436" font-size="13" fill="#78350f" text-anchor="middle">OpenAI-compatible API</text>
+  <text x="1045" y="454" font-size="13" fill="#78350f" text-anchor="middle">gpt-oss-120b via Groq</text>
+</svg>
