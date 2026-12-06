@@ -16,7 +16,7 @@ Search using a research question, a pasted abstract, or topics to include and ex
 - **Two-stage exclusion checking.** Exclusions such as "not about diet" are first applied as topic filters. A separate LLM call then checks the beginning of each candidate abstract and removes papers that discuss the excluded subject. If that check fails, the papers are shown and marked as not checked, never hidden silently.
 - **One-sentence paper summaries.** Each result gets a short plain-language summary of what the paper studies and how it relates to the request, based only on its abstract.
 - **Human-in-the-loop refinement.** If no papers match the requested combination of conditions, the LangGraph agent pauses and suggests changes, showing how many papers match each alternative.
-- **Transparent search process.** The interface displays live progress, while "Why these papers?" explains the searches performed and the topics matching each result.
+- **Transparent search process.** The interface displays live progress, and "Why these papers?" explains the searches performed and the topics responsible for matching your query with the papers.
 
 ## Evaluation highlights
 
